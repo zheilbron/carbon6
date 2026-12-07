@@ -1106,6 +1106,51 @@ mod compact_tests {
     }
 
     #[tokio::test]
+    async fn idle_compaction_records_when_a_paid_summary_does_not_save_space() {
+        struct LargeSummary;
+
+        #[async_trait::async_trait]
+        impl ModelClient for LargeSummary {
+            async fn stream(&self, req: &ModelRequest) -> Result<c6_llm::EventStream, LlmError> {
+                assert!(req.max_output_tokens.is_some_and(|max| max >= 1_000));
+                let events = [
+                    ModelEvent::TextDelta("investigation ".repeat(1_000)),
+                    ModelEvent::Usage(c6_llm::Usage { input_tokens: 1_200, output_tokens: 1_000, ..Default::default() }),
+                    ModelEvent::Done { stop_reason: "stop".into() },
+                ];
+                Ok(futures::stream::iter(events.into_iter().map(Ok)).boxed())
+            }
+        }
+
+        let journal = Arc::new(Journal::default());
+        let sink: Arc<dyn EventSink> = journal.clone();
+        let mut conv = Conversation {
+            history: vec![
+                Message::user_text("Old instruction"),
+                assistant(Block::Text("Old findings. ".repeat(400))),
+                Message::user_text("Keep the third-to-last instruction"),
+                assistant(Block::Text("Exact findings. ".repeat(100))),
+                Message::user_text("Keep the previous instruction"),
+                assistant(Block::Text("Exact error E123".into())),
+                Message::user_text("Keep the latest instruction"),
+                assistant(Block::Text("Waiting for instructions".into())),
+            ],
+            context_tokens: 0,
+        };
+        let reason = idle_compact_turn(5, &cfg(), &LargeSummary, &[], &sink, &mut conv, "", &CancellationToken::new()).await.unwrap();
+        assert_eq!(reason, TurnEndReason::Completed);
+        let events = journal.0.lock().unwrap();
+        assert!(!events.iter().any(|e| matches!(e, session_event::Kind::Compaction(_))));
+        let charged = events.iter().position(|e| matches!(e, session_event::Kind::Usage(u) if u.output_tokens == 1_000)).unwrap();
+        let skipped = events
+            .iter()
+            .position(|e| matches!(e, session_event::Kind::Notice(n) if n.quiet && n.title == "Idle compaction kept the original context"))
+            .expect("durably consume the idle attempt even though no compaction was applied");
+        assert!(charged < skipped && skipped < events.len() - 1);
+        assert!(matches!(events.last(), Some(session_event::Kind::TurnEnded(_))));
+    }
+
+    #[tokio::test]
     async fn idle_compaction_persists_verbatim_tail_with_matched_tools() {
         let cfg = cfg();
         let model = Model::default();

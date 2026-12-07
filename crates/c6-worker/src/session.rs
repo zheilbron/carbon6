@@ -11571,6 +11571,38 @@ mod claude_trim_tests {
         assert!(idle_compact_expired(&malformed, 0), "fail closed on malformed internal input");
     }
 
+    #[test]
+    fn discarded_idle_summary_cannot_supply_evidence_for_another_attempt() {
+        use session_event::Kind;
+
+        let mut observation = CacheObservation::default();
+        let attempt = c6_proto::Notice { title: "Idle compaction attempted".into(), message: "1000".into(), quiet: true, ..Default::default() };
+        let skipped = c6_proto::Notice { title: "Idle compaction kept the original context".into(), quiet: true, ..Default::default() };
+        let usage = Kind::Usage(c6_proto::Usage { input_tokens: 80_000, output_tokens: 1_000, ..Default::default() });
+        let began = Kind::TurnStarted(TurnStarted { turn: 2, ..Default::default() });
+        let ended = Kind::TurnEnded(TurnEnded { turn: 2, reason: TurnEndReason::Completed as i32 });
+        for (ts_ms, kind) in [
+            (1_000, usage.clone()),
+            (1_001, ended.clone()),
+            (3_301_000, Kind::Notice(attempt)),
+            (3_301_001, began.clone()),
+            (3_301_002, usage.clone()),
+            (3_301_003, Kind::Notice(skipped)),
+            (3_301_004, ended.clone()),
+        ] {
+            // This is the same fold on live appends and on actor reload.
+            observation.observe(&SessionEvent { ts_ms, kind: Some(kind), ..Default::default() });
+        }
+        assert_eq!(observation.usage.as_ref().map(|(ts, _)| *ts), Some(3_301_002), "the paid request still refreshes the request clock");
+        assert_eq!(observation.last_attempt_call_ms, Some(3_301_002), "the paid summary cannot schedule another idle summary");
+        for (ts_ms, kind) in [(3_302_000, began), (3_302_001, usage), (3_302_002, ended)] {
+            observation.observe(&SessionEvent { ts_ms, kind: Some(kind), ..Default::default() });
+        }
+        assert_eq!(observation.usage.map(|(ts, _)| ts), Some(3_302_001));
+        assert_eq!(observation.wait_started_ms, Some(3_302_002));
+        assert_ne!(observation.last_attempt_call_ms, Some(3_302_001), "new work can re-arm maintenance");
+    }
+
     fn call(tokens: u64, window: u64) -> SessionEvent {
         SessionEvent {
             kind: Some(session_event::Kind::Usage(c6_proto::Usage {
