@@ -3871,6 +3871,10 @@ pub struct DecisionEdit {
     pub note: Option<String>,
 }
 
+/// A task card can explicitly start without isolation after its worktree
+/// request was refused. Kept as an answer label for both old and new cards.
+pub const TASK_START_WITHOUT_WORKTREE: &str = "Start without worktree";
+
 /// `POST /api/v1/decisions/{id}/answer`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

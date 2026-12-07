@@ -96,7 +96,7 @@ pub(crate) async fn start(
         return Err(crate::bad_request("move request is too large"));
     }
     let last_seq = st.store.last_seq(session_id).await?;
-    if latest_place(&st.store, session_id, last_seq).await? != Some(expected_place_seq) {
+    if crate::sessions::latest_placement_event(st, session_id, last_seq).await?.map(|event| event.seq) != Some(expected_place_seq) {
         return Err(conflict("the session's place changed; refresh and try again"));
     }
     let id = Uuid::now_v7().to_string();
@@ -130,28 +130,6 @@ pub(crate) async fn start(
     st.registry.bump();
     st.attention.changed();
     Ok(id)
-}
-
-async fn latest_place(store: &Store, id: &str, at: u64) -> anyhow::Result<Option<u64>> {
-    let mut through = i64::try_from(at)?;
-    while through > 0 {
-        let page = sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM events WHERE session_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 32")
-            .bind(id)
-            .bind(through)
-            .fetch_all(&store.pool)
-            .await?;
-        if page.is_empty() {
-            break;
-        }
-        for row in page {
-            let ev = SessionEvent::decode(row.as_slice())?;
-            if matches!(ev.kind, Some(session_event::Kind::Started(_) | session_event::Kind::PlaceChanged(_))) {
-                return Ok(Some(ev.seq));
-            }
-            through = i64::try_from(ev.seq)? - 1;
-        }
-    }
-    Ok(None)
 }
 
 /// Use the same check on the live policy before dispatching data and again

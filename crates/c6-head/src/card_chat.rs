@@ -647,7 +647,10 @@ fn revised(d: &api::Decision, input: &Value) -> anyhow::Result<api::Decision> {
                     _ => next.document = text.into(),
                 }
             }
-            "worktree" => next.context["worktree"] = json!(value.as_bool().ok_or_else(|| bad_request("worktree must be a boolean"))?),
+            "worktree" => {
+                next.context["worktree"] = json!(value.as_bool().ok_or_else(|| bad_request("worktree must be a boolean"))?);
+                next.context["worktree_default"] = json!(false);
+            }
             "labels" => {
                 let labels: Vec<String> = serde_json::from_value(value.clone()).map_err(|_| bad_request("labels must be strings"))?;
                 if labels.len() > 50 || labels.iter().any(|s| s.len() > 200) {

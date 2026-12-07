@@ -1108,12 +1108,13 @@ async fn answer_locked(
         Some(card) => card.reference.clone(),
         None => reference_of(st, id).await?,
     };
-    // Destinations are chosen at answer time, including for older cards.
-    // The work writer checks that the target is open and in this realm.
-    let task_destination = d.kind == "task" && reference.starts_with("task:") && option.is_some_and(|o| o.starts_with(TASK_TO_WORK_PREFIX));
-    let task_new_work = d.kind == "task" && reference.starts_with("task:") && option == Some(TASK_TO_NEW_WORK);
+    // Plain starts and specific work destinations are chosen at answer time,
+    // including for older cards. The work writer checks the target and realm.
+    let task_card = d.kind == "task" && reference.starts_with("task:");
+    let task_extra = task_card && option.is_some_and(|o| o == api::TASK_START_WITHOUT_WORKTREE || o.starts_with(TASK_TO_WORK_PREFIX));
+    let task_new_work = task_card && option == Some(TASK_TO_NEW_WORK);
     match option {
-        Some(o) if !task_destination && !d.options.iter().any(|x| x.label == o) => {
+        Some(o) if !task_extra && !d.options.iter().any(|x| x.label == o) => {
             return Err(bad_request(format!("{o:?} is not one of its options")));
         }
         None if !d.options.is_empty() => return Err(bad_request("choose one of its options")),
@@ -1377,8 +1378,8 @@ async fn act(
             crate::updates::answer(st, version, option).await?;
         }
         (Some("task"), Some(_), Some(_)) => match option {
-            Some(TASK_START) => {
-                let session = start_task(st, d).await?;
+            Some(TASK_START | api::TASK_START_WITHOUT_WORKTREE) => {
+                let session = start_task(st, d, option == Some(api::TASK_START_WITHOUT_WORKTREE)).await?;
                 task_answer_message(st, d, format!("Start session: task card #{} {:?}. session:{session}", d.id, d.title)).await;
             }
             Some(TASK_HERE) => do_task_here(st, d).await?,
@@ -2018,6 +2019,36 @@ pub const TASK_TO_WORK: &str = "Add to this work";
 pub const TASK_TO_NEW_WORK: &str = "Add as new work";
 pub const TASK_TO_WORK_PREFIX: &str = "Add to work:";
 
+#[derive(PartialEq, Eq)]
+struct TaskPlace {
+    worker: String,
+    cwd: String,
+    ssh: String,
+}
+
+impl TaskPlace {
+    async fn current(st: &HeadState, row: crate::store::SessionRow) -> anyhow::Result<(Self, bool)> {
+        let placement = crate::sessions::current_placement(st, &row).await?;
+        let worktree = placement.as_ref().is_some_and(crate::sessions::Placement::in_worktree);
+        let cwd = placement.as_ref().map(crate::sessions::Placement::start_folder).filter(|p| !p.is_empty());
+        Ok((Self { worker: row.worker_id, cwd: cwd.map(str::to_owned).unwrap_or(row.cwd), ssh: row.ssh_target }, worktree))
+    }
+
+    async fn for_card(st: &HeadState, d: &api::Decision) -> anyhow::Result<(Self, bool)> {
+        let c = &d.context;
+        let stored_worktree = c["worktree"].as_bool().unwrap_or(false);
+        let s = |k: &str| c[k].as_str().unwrap_or("");
+        if let Some(row) = st.store.session(s("session")).await? {
+            let (place, in_worktree) = Self::current(st, row).await?;
+            // Older cards did not record whether their saved choice was explicit.
+            let worktree = if c["worktree_default"].as_bool() == Some(true) { in_worktree } else { stored_worktree };
+            Ok((place, worktree))
+        } else {
+            Ok((Self { worker: s("worker").into(), cwd: s("cwd").into(), ssh: s("ssh").into() }, stored_worktree))
+        }
+    }
+}
+
 /// An agent proposes a task for a separate session, or withdraws one
 /// (docs/task-cards.md): a card in its session and in Decisions.
 pub async fn task_card(st: &HeadState, session_id: &str, what: &str, params: &Value) -> anyhow::Result<Value> {
@@ -2063,25 +2094,15 @@ pub async fn task_card(st: &HeadState, session_id: &str, what: &str, params: &Va
         return Ok(json!({"id": id, "count": count + 1}));
     }
     let row = st.store.session(session_id).await?.ok_or_else(|| not_found("no such session"))?;
-    // Where it worked: its folder, or the repository its worktree came from.
-    let started = st.store.events_after(session_id, 0, 1).await?.into_iter().find_map(|e| match e.kind {
-        Some(session_event::Kind::Started(s)) => Some(s),
-        _ => None,
-    });
-    let in_worktree = started.as_ref().is_some_and(|s| !s.worktree_branch.is_empty());
-    let folder = match started.as_ref() {
-        Some(s) if in_worktree && !s.repo_root.is_empty() => s.repo_root.clone(),
-        Some(s) => s.cwd.clone(),
-        None => row.cwd.clone(),
-    };
-    let worktree = params["worktree"].as_bool().unwrap_or(in_worktree);
+    let (place, in_worktree) = TaskPlace::current(st, row).await?;
+    let worktree = params["worktree"].as_bool();
     let labels: Vec<String> = params["labels"].as_array().into_iter().flatten().filter_map(|l| l.as_str().map(str::to_owned)).collect();
     let d = api::DecisionIn {
         kind: "task".into(),
         title,
         document: why,
-        context: json!({"session": session_id, "prompt": prompt, "worker": row.worker_id, "cwd": folder, "ssh": row.ssh_target,
-            "worktree": worktree, "labels": labels}),
+        context: json!({"session": session_id, "prompt": prompt, "worker": place.worker, "cwd": place.cwd, "ssh": place.ssh,
+            "worktree": worktree.unwrap_or(in_worktree), "worktree_default": worktree.is_none(), "labels": labels}),
         source: format!("session:{session_id}"),
         priority: "low".into(),
         group: "Suggested tasks".into(),
@@ -2108,9 +2129,8 @@ pub async fn task_card(st: &HeadState, session_id: &str, what: &str, params: &Va
 /// (docs/batch-starts.md §4).
 pub const MAX_BATCH: usize = 10;
 
-/// Open task cards `ids`, checked to be startable together: 2 to
-/// [`MAX_BATCH`], each visible to `caller`, all in the same place (realm,
-/// worker, folder, SSH target).
+/// Open task cards `ids`: 2 to [`MAX_BATCH`], each visible to `caller`.
+/// Their placement is checked when starting a new session together.
 async fn batch_cards(st: &HeadState, ids: &[i64], caller: &Caller) -> anyhow::Result<Vec<api::Decision>> {
     let mut seen = std::collections::HashSet::new();
     if ids.len() < 2 || ids.len() > MAX_BATCH || !ids.iter().all(|i| seen.insert(*i)) {
@@ -2127,18 +2147,6 @@ async fn batch_cards(st: &HeadState, ids: &[i64], caller: &Caller) -> anyhow::Re
             return Err(bad_request(format!("task card #{id} is already {}", d.state)));
         }
         cards.push(d);
-    }
-    let place = |d: &api::Decision| {
-        let c = &d.context;
-        (
-            d.realm.clone(),
-            c["worker"].as_str().unwrap_or("").to_owned(),
-            c["cwd"].as_str().unwrap_or("").to_owned(),
-            c["ssh"].as_str().unwrap_or("").to_owned(),
-        )
-    };
-    if cards.iter().any(|d| place(d) != place(&cards[0])) {
-        return Err(bad_request("these task cards would run in different places: start together only those in the same folder"));
     }
     Ok(cards)
 }
@@ -2175,6 +2183,14 @@ pub async fn task_batch(st: &HeadState, ids: &[i64], how: &str, caller: &Caller,
     };
     match how {
         "start" => {
+            let (place, mut worktree) = TaskPlace::for_card(st, &cards[0]).await?;
+            for d in &cards[1..] {
+                let (other, wants_worktree) = TaskPlace::for_card(st, d).await?;
+                if other != place || d.realm != cards[0].realm {
+                    return Err(bad_request("these task cards would run in different places: start together only those in the same folder"));
+                }
+                worktree |= wants_worktree;
+            }
             let tasks = cards
                 .iter()
                 .enumerate()
@@ -2186,8 +2202,8 @@ pub async fn task_batch(st: &HeadState, ids: &[i64], how: &str, caller: &Caller,
             let template = crate::prompts::get(st, "session.task_batch", &cards[0].realm).await;
             let prompt = api::prompts::fill(&template, &[("tasks", &tasks)]);
             let title = format!("{} + {} more", cards[0].title, cards.len() - 1);
-            let worktree = cards.iter().any(|d| d.context["worktree"].as_bool().unwrap_or(false));
-            let session = start_task_with(st, &cards[0], &prompt, &title, &proposers, worktree).await?;
+            let launch = TaskLaunch { place, worktree, without_worktree: false };
+            let session = start_task_with(st, &cards[0], &prompt, &title, &proposers, launch).await?;
             let answer = json!({"option": TASK_START, "values": {}});
             for d in &cards {
                 if d.id != cards[0].id {
@@ -2276,10 +2292,16 @@ fn card_labels(labels: &Value) -> Vec<String> {
         .collect()
 }
 
-async fn start_task(st: &HeadState, d: &api::Decision) -> anyhow::Result<String> {
-    let c = &d.context;
-    let prompt = c["prompt"].as_str().unwrap_or("").to_owned();
-    start_task_with(st, d, &prompt, &d.title, &[], c["worktree"].as_bool().unwrap_or(false)).await
+struct TaskLaunch {
+    place: TaskPlace,
+    worktree: bool,
+    without_worktree: bool,
+}
+
+async fn start_task(st: &HeadState, d: &api::Decision, without_worktree: bool) -> anyhow::Result<String> {
+    let (place, worktree) = TaskPlace::for_card(st, d).await?;
+    let launch = TaskLaunch { place, worktree, without_worktree };
+    start_task_with(st, d, d.context["prompt"].as_str().unwrap_or(""), &d.title, &[], launch).await
 }
 
 /// Starts a session where card `d`'s session worked, on `prompt`, titled
@@ -2290,8 +2312,9 @@ async fn start_task_with(
     prompt: &str,
     title: &str,
     also: &[String],
-    worktree: bool,
+    launch: TaskLaunch,
 ) -> anyhow::Result<String> {
+    let TaskLaunch { place, worktree, without_worktree } = launch;
     let c = &d.context;
     let s = |k: &str| c[k].as_str().unwrap_or("").to_owned();
     let workers = st.store.workers().await?;
@@ -2301,7 +2324,7 @@ async fn start_task_with(
     let worker = workers
         .iter()
         .filter(online)
-        .find(|w| w.id == s("worker"))
+        .find(|w| w.id == place.worker)
         .or_else(|| workers.iter().find(online))
         .ok_or_else(|| bad_request("no worker is online to start it"))?;
     let mut labels = card_labels(&c["labels"]);
@@ -2313,8 +2336,8 @@ async fn start_task_with(
         }
     }
     let mut req: api::CreateSession = serde_json::from_value(json!({
-        "worker_id": worker.id, "cwd": s("cwd"), "connection_id": "", "model": "", "realm": d.realm,
-        "ssh": if s("ssh").is_empty() { Value::Null } else { json!(s("ssh")) },
+        "worker_id": worker.id, "cwd": place.cwd, "connection_id": "", "model": "", "realm": d.realm,
+        "ssh": if place.ssh.is_empty() { None } else { Some(place.ssh) },
         "worktree": worktree,
         "prompt": prompt, "title": title, "labels": labels,
     }))?;
@@ -2340,6 +2363,10 @@ async fn start_task_with(
             Ok(_) => {}
             Err(e) => warn!(decision = d.id, "planning its start: {e:#}"),
         }
+    }
+    if without_worktree {
+        req.worktree = false;
+        req.worktree_options = None;
     }
     let session = crate::sessions::create_from_task_card(st, req).await?;
     // It joins that work only when it starts as the work does.

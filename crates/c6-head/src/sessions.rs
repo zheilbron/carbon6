@@ -261,6 +261,10 @@ async fn create_linked_with_origin(
     let mut effort = check_effort(req.effort.clone())?;
     // No folder: the worker gives the session a scratch workspace.
     if req.cwd.trim().is_empty() && req.worktree && req.ssh.is_none() {
+        if task_card {
+            return Err(bad_request(format!("A Git worktree needs a repository folder. Use {} on the task card.",
+                api::TASK_START_WITHOUT_WORKTREE)));
+        }
         return Err(bad_request("a git worktree needs a folder"));
     }
     let mut ssh = req.ssh.as_deref().map(str::trim).unwrap_or("").to_owned();
@@ -290,6 +294,19 @@ async fn create_linked_with_origin(
         return Err(bad_request(format!("{} is not available to realm {realm}", worker.name)));
     }
     let cwd = req.cwd.trim().to_owned();
+    // Only an explicit negative probe is conclusive. A disconnected/old worker
+    // or an inconclusive probe retains the usual worker-side start checks.
+    if task_card
+        && req.worktree
+        && ssh.is_empty()
+        && let Ok(status) = st.registry.call(worker_id, "git.status", json!({"path": cwd}), Duration::from_secs(5)).await
+        && status["repo"].as_bool() == Some(false)
+    {
+        return Err(bad_request(format!(
+            "The task's folder is not a Git repository. Use {} on the task card.",
+            api::TASK_START_WITHOUT_WORKTREE
+        )));
+    }
     let (connection_id, model, mut subagent_model, mut subagent_connection_id, mut subagent_effort, tools) = {
         let mut route_labels = labels.clone();
         route_labels.extend(api::labels::auto_labels(&worker.name, "", if cwd.starts_with('/') { &cwd } else { "" }, "", "", &ssh));
@@ -2815,6 +2832,79 @@ pub(crate) struct Placement {
     uncommitted_files: u32,
 }
 
+impl Placement {
+    fn from_event(event: SessionEvent, worker: &mut String) -> Option<Self> {
+        let seq = event.seq;
+        match event.kind {
+            Some(session_event::Kind::Started(s)) => Some(Self {
+                seq,
+                worker_id: worker.clone(),
+                cwd: s.cwd,
+                worktree_branch: s.worktree_branch,
+                repo_root: s.repo_root,
+                copied_paths: Vec::new(),
+                uncommitted_files: 0,
+            }),
+            Some(session_event::Kind::PlaceChanged(p)) => p.to.map(|s| {
+                if !s.worker_id.is_empty() {
+                    worker.clone_from(&s.worker_id);
+                }
+                Self {
+                    seq,
+                    worker_id: worker.clone(),
+                    cwd: s.cwd,
+                    worktree_branch: s.worktree_branch,
+                    repo_root: s.repo_root,
+                    copied_paths: p.copied_paths,
+                    uncommitted_files: p.uncommitted_files,
+                }
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn in_worktree(&self) -> bool {
+        !self.worktree_branch.is_empty()
+    }
+
+    /// Starts from the source repository when the session has a worktree,
+    /// not from that session's checked-out branch.
+    pub(crate) fn start_folder(&self) -> &str {
+        if self.in_worktree() && !self.repo_root.is_empty() { &self.repo_root } else { &self.cwd }
+    }
+}
+
+/// Find the latest durable placement in the raw journal without loading the
+/// whole transcript. The watermark comes from the same session row as its
+/// current route, so a concurrent move cannot mix the two placements.
+pub(crate) async fn latest_placement_event(st: &HeadState, id: &str, at: u64) -> anyhow::Result<Option<SessionEvent>> {
+    let mut through = i64::try_from(at)?;
+    while through > 0 {
+        let page = sqlx::query_scalar::<_, Vec<u8>>("SELECT data FROM events WHERE session_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 32")
+            .bind(id)
+            .bind(through)
+            .fetch_all(&st.store.pool)
+            .await?;
+        if page.is_empty() {
+            break;
+        }
+        for row in page {
+            let ev = SessionEvent::decode(row.as_slice())?;
+            if matches!(ev.kind, Some(session_event::Kind::Started(_) | session_event::Kind::PlaceChanged(_))) {
+                return Ok(Some(ev));
+            }
+            through = i64::try_from(ev.seq)? - 1;
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) async fn current_placement(st: &HeadState, session: &SessionRow) -> anyhow::Result<Option<Placement>> {
+    let event = latest_placement_event(st, &session.id, u64::try_from(session.last_seq)?).await?;
+    let mut worker = session.worker_id.clone();
+    Ok(event.and_then(|event| Placement::from_event(event, &mut worker)))
+}
+
 /// Current and previous places, newest first. This reads raw events because
 /// conversation rewind must neither undo placement nor erase its history.
 pub(crate) async fn placements(st: &HeadState, session_id: &str) -> anyhow::Result<Vec<Placement>> {
@@ -2829,32 +2919,7 @@ pub(crate) async fn placements(st: &HeadState, session_id: &str) -> anyhow::Resu
         .unwrap_or(session.worker_id);
     Ok(events
         .into_iter()
-        .filter_map(|event| match event.kind {
-            Some(session_event::Kind::Started(s)) => Some(Placement {
-                seq: event.seq,
-                worker_id: worker.clone(),
-                cwd: s.cwd,
-                worktree_branch: s.worktree_branch,
-                repo_root: s.repo_root,
-                copied_paths: Vec::new(),
-                uncommitted_files: 0,
-            }),
-            Some(session_event::Kind::PlaceChanged(p)) => p.to.map(|s| {
-                if !s.worker_id.is_empty() {
-                    worker.clone_from(&s.worker_id);
-                }
-                Placement {
-                    seq: event.seq,
-                    worker_id: worker.clone(),
-                    cwd: s.cwd,
-                    worktree_branch: s.worktree_branch,
-                    repo_root: s.repo_root,
-                    copied_paths: p.copied_paths,
-                    uncommitted_files: p.uncommitted_files,
-                }
-            }),
-            _ => None,
-        })
+        .filter_map(|event| Placement::from_event(event, &mut worker))
         .collect::<Vec<_>>()
         .into_iter()
         .rev()

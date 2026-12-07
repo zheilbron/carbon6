@@ -262,7 +262,7 @@ pub fn CardsTogether(#[prop(into)] cards: Signal<Vec<Decision>>, refresh: Callba
         <Show when=move || shown.get()>
             {dialog("Start together", close, move || {
                 let all = cards.get();
-                let place = chosen().first().map(card_place);
+                let first = chosen().into_iter().next();
                 let one_session = {
                     let c = chosen();
                     c.len() >= 2 && c.iter().all(|d| d.context["session"] == c[0].context["session"])
@@ -273,7 +273,11 @@ pub fn CardsTogether(#[prop(into)] cards: Signal<Vec<Decision>>, refresh: Callba
                     <ul class="min-h-0 space-y-1 overflow-y-auto">
                         {all.into_iter().map(|d| {
                             let id = d.id;
-                            let fits = place.as_ref().is_none_or(|p| *p == card_place(&d));
+                            let fits = first.as_ref().is_none_or(|p| {
+                                // Cards raised before and after moving a session
+                                // share its current place, not their old hints.
+                                (p.realm == d.realm && p.context["session"] == d.context["session"]) || card_place(p) == card_place(&d)
+                            });
                             let why = (!fits).then(|| format!("In {}, not with the others", card_where(&d)));
                             view! {
                                 <li>

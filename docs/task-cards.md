@@ -7,7 +7,7 @@ Status: built (2026-10-20). Decided: shown in the session that raised them and i
 While an agent works, it notices things worth doing that don't belong in the current change: dead code, a stale doc, a missing test, a confirmed TODO, a security issue spotted in passing. Instead of doing them, which bloats the change, or forgetting them, it proposes each as a **task card**:
 
 - A title and one or two lines on why now.
-- **Start session** is the primary button. It begins a new session that does the task: same worker, folder and realm, with a self-contained prompt the agent wrote.
+- **Start session** is the primary button. It begins a new session that does the task, using the proposing session's current place and the card's self-contained prompt.
 - **Do it here** is an outlined secondary button. It has the session that proposed it do it, as your next message to it; its tooltip names that session.
 - **Save for later** is an identical outlined secondary button. It keeps the card as a to-do in the work its session belongs to (docs/work.md), creating new work if it belongs to none. Its tooltip names the work when available.
 - **Not now** is quiet; it puts the card away.
@@ -21,7 +21,7 @@ The current session carries on undisturbed, never waiting on a card.
 
 - **A tool:** `task_propose {title, why, prompt, worktree?, labels?}`.
   - `prompt` must stand alone, including file paths and enough context to act without this conversation, which is not forwarded automatically. The new session also gets its session instructions and environment; this is context delivery, not file or realm isolation.
-  - `worktree: true` starts the task in a fresh git worktree, so it doesn't touch the current one. That's the default when this session uses one.
+  - `worktree: true` starts the task in a fresh Git worktree, without changing the source checkout. If omitted, the default follows whether the proposing session is in a worktree at Start.
   - Returns the card's id.
 - **And its pair,** `task_withdraw {id, why}`: the agent withdraws a card that went stale, for example because it fixed the thing after all.
   - If this session's card was already answered, the tool succeeds without changing it and says what happened, for example `task card #177 already closed: Not now, nothing to do`. It still refuses unknown ids and cards proposed by another session.
@@ -38,7 +38,7 @@ A decision, so it's kept, listed and answered like everything else that needs yo
 
 - `kind: "task"`, `priority: "low"`, `group: "Suggested tasks"`;
 - `ref: "task:<session>:<id>"`, `options: ["Start it", "Do it here", "Add to this work", "Add as new work", "Not now"]`;
-- `context: {session, prompt, worker, cwd, repo, worktree, labels}`;
+- `context: {session, prompt, worker, cwd, ssh, worktree, worktree_default, labels}`. The placement fields are hints from proposal time; `worktree_default` distinguishes an omitted choice from an explicit one.
 - `document`: the why, then the prompt in a collapsed block, so you see exactly what the new session will be told.
 
 The stored option labels above remain the action identifiers for compatibility with existing cards and the head. The UI maps **Start session** to `Start it`, **Save for later** to `Add to this work`, and confirmed **New work** to `Add as new work`, with the name in the structured answer's `values.work_title` string (never concatenated into the action). The head accepts that extra field only for task-card New work answers, validates its type and the normal work-title limits, and passes it to `work::keep_todo`. Quotes, colons, backslashes, Unicode and markup-like text are data. Old clients omitting it still use the card title. Do it here and Not now keep their identifiers. For an existing destination the answer accepts `Add to work:<id>`, including on old cards without that stored option. Only task-card decisions accept this dynamic option; the head validates that the work exists, is open and is in the card's realm, which the answering caller must be able to see. A failed save leaves the decision open. No database migration is needed.
@@ -52,12 +52,16 @@ Where it shows:
 
 **Start session** creates a session from the card's own prompt, not a helper to settle the decision:
 
-- same worker (or any online one, if it's gone), folder, repo and realm;
-- a fresh worktree if `worktree`;
+- the worker (or an online fallback), folder and SSH target from the proposing session's latest recorded placement, in the card's realm;
+- if worktree isolation is requested, a fresh worktree, made from the source repository when the proposing session already has a worktree;
 - model by routing, with the labels `task-card` and `from:<session>`;
 - title = the card's title.
 
 The card is answered with "Start it" and names the new session ("working session ↗"). Starting one is never automatic.
+
+Cards already open also use the current placement, so a move between proposal and Start doesn't leave the task pointing at the old folder. Old cards keep their stored worktree choice because they didn't record whether it was explicit. If the proposing session no longer exists, Start uses the card's stored place. A start that reuses a work item's checkout or follows its template still uses that work's start plan. **Start together** rechecks that the cards share a place before creating a session; the picker uses the cards' saved hints for different proposers.
+
+If the worker confirms the start folder is not a Git repository, Start leaves the card open and creates no session. Choose **Start without worktree** on the card to start in that folder without isolation. API clients can send `option: "Start without worktree"`. If a grouped start is refused this way, the cards stay open and can be started individually.
 
 The new session is on its own from there: nothing it does is reported back to the session that proposed the card. You see its result in the new session (linked from the card), and the `from:<session>` label ties the two together.
 

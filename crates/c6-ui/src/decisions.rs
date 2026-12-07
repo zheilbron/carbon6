@@ -860,7 +860,8 @@ pub(crate) fn DecisionCard(
         });
     };
     let submit = move |option: Option<String>, work_title: Option<String>| {
-        let start_task = task && option.as_deref() == Some(TaskAction::Start.option());
+        let start_task =
+            task && option.as_deref().is_some_and(|o| o == TaskAction::Start.option() || o == c6_api::TASK_START_WITHOUT_WORKTREE);
         let mut fields = serde_json::Map::new();
         for (f, v) in values.get_value() {
             let text = v.get_untracked();
@@ -1026,7 +1027,18 @@ pub(crate) fn DecisionCard(
             })}
             {answered.map(|a| view! { <p class="text-sm text-emerald-700 dark:text-emerald-400">{format!("Answered: {a}")}</p> })}
             {(!has_closure && !d.note.is_empty()).then(|| view! { <p class="text-sm text-zinc-600 dark:text-zinc-400">{format!("Note: {}", d.note)}</p> })}
-            {move || error.get().map(|e| view! { <ErrorBox message=e /> })}
+            {move || error.get().map(|e| {
+                let retry_plain = task && open && e.contains(c6_api::TASK_START_WITHOUT_WORKTREE);
+                view! {
+                    <ErrorBox message=e />
+                    {retry_plain.then(|| view! {
+                        <button class=format!("{BUTTON_QUIET} {TASK_SECONDARY} pointer-coarse:min-h-11") disabled=move || busy.get()
+                            on:click=move |_| submit(Some(c6_api::TASK_START_WITHOUT_WORKTREE.into()), None)>
+                            {c6_api::TASK_START_WITHOUT_WORKTREE}
+                        </button>
+                    })}
+                }
+            })}
             {open.then(|| if d.kind == "task" {
                 let live = api::live();
                 let proposing = Memo::new(move |_| live.sessions.with(|ss| ss.iter().find(|s| Some(&s.id) == task_session.read_value().as_ref()).cloned()));

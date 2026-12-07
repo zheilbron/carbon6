@@ -3647,6 +3647,17 @@ retain unknown provenance on an old `card-answer` event. No history backfill is
 run. Full UI builds, browser matrices and workspace checks should run on the
 combined change, not on a stale WASM artifact.
 
+## Task-card starts after a move
+
+`cargo test -p c6-worker --test it session_moves::task_card_` selects the
+task-card placement cases. They cover inheriting the worktree default after a
+same-worker move, starting a card proposed in scratch after a cross-worker
+move to a repository, and creating a separate worktree from an unmoved
+proposer. The task writes a marker in its own worktree; the proposing session's
+folder and the repository checkout stay unchanged. The non-Git case checks
+that refusing a worktree leaves the card open without creating a session and
+that an explicit plain start still works.
+
 ## Cache lifetime learning and background keep-warm
 
 `cargo test -p c6-head --lib cache_lifetime` checks provider defaults, five-gap
