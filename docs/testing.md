@@ -736,7 +736,7 @@ UI_BROWSER_PASSES=3 make ui-browser-test
 ```
 
 The runner covers workspace-open, motion, comment-sheet, phone-picker, phone-bar,
-theme (`--browser`), settings-lists, resource-lifecycle, markdown-html, status-row,
+theme (`--browser`), settings-lists, settings-memory, resource-lifecycle, markdown-html, status-row,
 stale-transcript, transcript-press and transcript-times in each engine, plus Chromium ring-render.
 It also includes the previously separate message-edit, message-origin,
 comments-design and session-sheet acceptance gates. This is a curated list, not
@@ -1043,6 +1043,13 @@ removing, all field kinds, rejected/successful saves, reload and same-page
 section remounts, and the console's root/realm routing selector. It mocks only
 private loopback APIs; no live settings are read or written. To run it alone:
 `ENGINE=both node crates/c6-ui/tests/settings-lists.cjs`.
+
+`settings-memory.cjs` exercises the production Memory editor on desktop and
+phone in Chromium and WebKit. With a loopback-only fake head, it opens a
+legacy row, checks exact validation text and draft retention on a rejected
+pin, then saves, cancels an unpin, unpins and adds a new note without inheriting
+the old draft. It checks the request body for changes to existing fields.
+Select it with `BROWSER_SUITES=settings-memory make ui-browser-test`.
 
 `resource-lifecycle.cjs` covers caller-owned resources in 16 desktop contexts
 (Chromium/WebKit, light/dark): Saved's synchronous `done` dependency, action-tick

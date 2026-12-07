@@ -293,11 +293,12 @@ Sessions carry labels, which group them and decide which settings apply.
 
 ### Memory
 
-Notes kept across sessions (**Settings → Memory**). Each has a scope: one label, like `host:web1`, `repo:github.com/acme/app` or `client:acme`, or none for every session.
+Use **Settings → Memory** to keep notes across sessions. A **Scope** is one label, such as `example:orchards`; leave it blank to apply to every session that can see the note. Write the **Full note**, and optionally add a **Short rule or summary** (one line) and a **Topic** for grouping related notes. For example, use “Label each sample crate” as a short rule under “Harvest,” with the exact labeling procedure in the full note.
 
-- **Where they go:** a new session gets the notes for its labels in its instructions, most specific and newest first.
-- **The agent keeps them current:** it saves durable facts with `remember` (how a machine is set up, where things are, your preferences), corrects a note by replacing it, and removes stale ones with `forget`. Each change shows in the transcript.
-- **Editing:** you can add, edit and delete notes in Settings. Notes written by an agent link to the session that wrote them.
+- **Full notes or a grouped index.** New sessions get the matching notes in full if they fit within **8,000 UTF-8 bytes** of rendered memory. Above that cutoff, the session gets a grouped topic index with short rules or previews, rather than all the bodies. When live lookup is available, the agent can search the current eligible notes and open the full text by ID; it is not limited to entries shown in the prompt. A session without the lookup tools cannot fetch those details on demand.
+- **Always.** Check **Always** for a note that matching sessions need in full even in index mode. Only you can pin notes in the browser; agents cannot. The head enforces a **4,000 UTF-8 byte** budget for pinned full-text rows, including their IDs and scopes. It counts pins across the realm and any pins approved for global use, even if their scopes differ. If a save would exceed the budget, shorten or unpin notes, then retry. Unpinning does not delete the note.
+- **Existing notes.** You don't have to rewrite old notes: without a summary, the index may show a short excerpt or only a reference to the note. The saved body is unchanged. Agents still use `remember` and `forget` to maintain notes; those changes show in the transcript. Notes written by an agent link to the session that wrote them.
+- **Visibility.** Both the index and live memory lookup respect the session's realm and scope. An unrelated session does not see the note or its preview. A blank scope and **Always** do not share a note with other realms. Publishing a Root note for use across realms requires a separate explicit approval; editing a note in Settings does not publish it.
 
 ### Policies and approvals
 
