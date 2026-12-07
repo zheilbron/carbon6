@@ -131,13 +131,6 @@ async fn sessions_come_in_from_claude_code_and_codex() {
         (assistant && tool_result).then_some(())
     })
     .await;
-    // The import's row is written just after its session: wait for both.
-    eventually("both in the summary", async || {
-        let summary = ok(send(M::GET, "imports", json!({})).await).await;
-        (summary.as_array().unwrap().len() == 2).then_some(())
-    })
-    .await;
-
     // The file grows (you go on in Claude Code): the session follows.
     let mut f = std::fs::OpenOptions::new().append(true).open(&cc_file).unwrap();
     use std::io::Write;
@@ -152,6 +145,34 @@ async fn sessions_come_in_from_claude_code_and_codex() {
     eventually("the new message", async || {
         let ev = events(cc_id).await;
         serde_json::to_string(&ev).unwrap().contains("and the other test?").then_some(())
+    })
+    .await;
+
+    // Claude Code forks copy the original rows (and their sessionId). Publish
+    // the complete fork after the original is imported, before continuing it.
+    let fork_id = "3f2c70ab-1234-4567-8abc-123456789abc";
+    let fork_prompt = "try a different approach in the fork";
+    let mut fork_text = std::fs::read_to_string(&cc_file).unwrap();
+    fork_text.push_str(&lines(&[json!({"type": "user", "sessionId": fork_id, "timestamp": "2026-10-01T11:01:00Z",
+                                       "message": {"role": "user", "content": fork_prompt}})]));
+    let staged = cc.join("fork.tmp");
+    std::fs::write(&staged, fork_text).unwrap();
+    std::fs::rename(staged, cc.join(format!("{fork_id}.jsonl"))).unwrap();
+
+    let has_user = |ev: &[Value], text: &str| ev.iter().any(|e| e["type"] == "user" && e["text"] == text);
+    eventually("the separate Claude Code fork transcript", async || {
+        let fork = if session(fork_id).await["id"] == fork_id { events(fork_id).await } else { Vec::new() };
+        assert!(!has_user(&events(cc_id).await, fork_prompt), "the fork's new message landed in the original session");
+        (has_user(&fork, "fix the flaky build") && has_user(&fork, fork_prompt)).then_some(())
+    })
+    .await;
+
+    // The summary groups the three imports into two source/realm rows.
+    eventually("all three imports in the summary", async || {
+        let summary = ok(send(M::GET, "imports", json!({})).await).await;
+        let rows = summary.as_array().unwrap();
+        let total = rows.iter().filter_map(|r| r["sessions"].as_u64()).sum::<u64>();
+        (rows.len() == 2 && total == 3).then_some(())
     })
     .await;
 
