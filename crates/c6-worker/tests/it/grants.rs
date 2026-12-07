@@ -330,11 +330,19 @@ async fn append_targets_resolve_display_names_without_exposing_records() {
     .json()
     .await
     .unwrap();
-    let decision = eventually("the append grant request by display name", async || {
-        let open: Vec<Decision> = http.get(format!("{api}/decisions?realm=contributors")).send().await.ok()?.json().await.ok()?;
-        open.into_iter().find(|d| d.title.contains("append suggestion-box's collection suggestions"))
-    })
-    .await;
+    let tool_result = |request: usize| {
+        let requests = mock.requests();
+        requests.get(request)?["messages"].as_array()?.iter().rev().find(|m| m["role"] == "tool")?["content"]
+            .as_str()
+            .map(str::to_owned)
+    };
+    // Wait for the tool result, not for it to succeed: the old code returns
+    // an error for a display name and never opens a decision.
+    let result = eventually("the append request tool result", async || tool_result(1)).await;
+    assert!(result.contains("requested (decision #"), "append request by display name failed: {result}");
+    let open: Vec<Decision> =
+        http.get(format!("{api}/decisions?realm=contributors")).send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+    let decision = open.into_iter().find(|d| d.title.contains("append suggestion-box's collection suggestions")).unwrap();
     let grants: Vec<c6_api::Grant> = http.get(format!("{api}/grants?realm=contributors")).send().await.unwrap().json().await.unwrap();
     let requested = grants.iter().find(|g| g.state == "requested").unwrap();
     assert_eq!(requested.scope, json!({"collection": "suggestions"}));
@@ -351,13 +359,9 @@ async fn append_targets_resolve_display_names_without_exposing_records() {
     mock.push(Reply::Text("Permission received.".into()));
     assert!(post(&format!("decisions/{}/answer", decision.id), json!({"option": "Allow"})).await.unwrap().status().is_success());
     assert!(other_realm("Idea Desk").await.unwrap().status().is_success());
-    let discovered = eventually("the session discovered the append schema through carbon6", async || {
-        let reqs = mock.requests();
-        let last = reqs.last()?["messages"].to_string();
-        (last.contains("Your grant request was allowed") && last.contains("$defs")).then_some(last)
-    })
-    .await;
-    assert!(discovered.contains("suggestions") && discovered.contains("question"));
+    let discovered = eventually("the append discovery tool result", async || tool_result(3)).await;
+    assert!(mock.requests()[2]["messages"].to_string().contains("Your grant request was allowed"));
+    assert!(discovered.contains("$defs") && discovered.contains("suggestions") && discovered.contains("question"), "{discovered}");
     assert!(!discovered.contains("private example") && !discovered.contains("existing row"));
 
     let expected = json!({"realm": "suggestion-box", "collections": [{"name": "suggestions", "schema": write_schema}]});
