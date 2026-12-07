@@ -28,6 +28,40 @@ pub fn check_schema(schema: &Value) -> Result<(), String> {
     }
 }
 
+/// The constraints a writer needs, without annotations such as descriptions,
+/// examples and defaults. Recurse only into schema positions: enum/const
+/// values and property names are data, not keywords to filter.
+pub(crate) fn write_constraints(schema: &Value) -> Value {
+    let Some(o) = schema.as_object() else { return schema.as_bool().map(Value::Bool).unwrap_or(Value::Null) };
+    let mut out = Map::new();
+    for (key, value) in o {
+        let constraint = match key.as_str() {
+            "properties" | "$defs" | "definitions" => {
+                let Some(entries) = value.as_object() else { continue };
+                Value::Object(entries.iter().map(|(name, sub)| (name.clone(), write_constraints(sub))).collect())
+            }
+            "anyOf" | "oneOf" | "allOf" => {
+                let Some(entries) = value.as_array() else { continue };
+                Value::Array(entries.iter().map(write_constraints).collect())
+            }
+            "items" | "additionalProperties" => write_constraints(value),
+            "type" if value.is_string() => value.clone(),
+            "type" | "required" => {
+                let Some(entries) = value.as_array() else { continue };
+                Value::Array(entries.iter().filter(|v| v.is_string()).cloned().collect())
+            }
+            "$ref" | "pattern" if value.is_string() => value.clone(),
+            "enum" if value.is_array() => value.clone(),
+            "const" => value.clone(),
+            "minItems" | "maxItems" | "minLength" | "maxLength" if value.as_u64().is_some() => value.clone(),
+            "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum" if value.is_number() => value.clone(),
+            _ => continue,
+        };
+        out.insert(key.clone(), constraint);
+    }
+    Value::Object(out)
+}
+
 fn walk(root: &Value, s: &Value, problems: &mut Vec<String>, depth: usize) {
     if depth > 64 {
         problems.push("the schema nests too deeply".into());

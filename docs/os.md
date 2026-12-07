@@ -215,6 +215,7 @@ grant(id, from_realm, to_realm,
 - **Knowledge:** a session's (or a realm token's) memex search also searches the realms that granted it reads, limited to the grant's kinds. Hits from there carry `realm`. Getting an item by id falls back to those realms.
 - **Operations:** a granted operation runs in the realm that owns it, which is how a realm drafts mail through home's accounts. Each call is logged on the grant.
 - **Requests:** an agent's `grant_request` creates a requested grant and a decision (Allow or Deny). Your answer puts the grant in force, or denies it, and the session hears the answer as a message. Revoking a request settles its decision.
+- **Filing with an append grant:** an agent can pass the destination realm's exact display name to `grant_request` for a collection append grant; it still needs the exact collection name in `scope`. The `collections.append_targets` operation takes `target` (display name or realm ID) and returns the destination ID plus only the names and write constraints of collections the caller has an active append grant for. Use that ID and a returned collection name to create a record. Append does not grant access to existing records or their counts, or permission to replace or delete them.
 
 ### 3.15 As built (step 4d)
 

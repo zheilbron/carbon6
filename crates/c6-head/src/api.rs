@@ -330,6 +330,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/settings/prompts", get(list_prompts))
         .route("/api/v1/settings/prompts/{name}", put(put_prompt))
         .route("/api/v1/collections", get(list_collections).post(create_collection))
+        .route("/api/v1/collection-append-targets", get(collection_append_targets))
         .route("/api/v1/collections/{name}", get(get_collection).patch(update_collection).delete(drop_collection))
         .route("/api/v1/collections/{name}/query", post(query_records))
         .route("/api/v1/collections/{name}/records", get(list_records).post(create_record))
@@ -4815,6 +4816,21 @@ async fn list_collections(
 ) -> ApiResult<Json<Vec<api::Collection>>> {
     let realm = realm_for(&st, &caller, &r).await?;
     Ok(Json(crate::collections::list(&st, &realm).await?))
+}
+
+#[derive(serde::Deserialize, schemars::JsonSchema)]
+pub(crate) struct AppendTargetQuery {
+    /// The destination's ID or exact display name, not the calling realm.
+    target: String,
+}
+
+async fn collection_append_targets(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Query(q): Query<AppendTargetQuery>,
+) -> ApiResult<Json<crate::grants::AppendTargets>> {
+    let to = caller.realm.as_deref().ok_or_else(|| crate::forbidden("append target discovery requires a realm-scoped caller"))?;
+    Ok(Json(crate::grants::append_targets(&st, to, &q.target, &writer(&caller)).await?))
 }
 
 async fn create_collection(

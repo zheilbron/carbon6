@@ -713,12 +713,14 @@ simple_tool!(
     "GrantRequest",
     "Asks the user to let this realm use another realm's data, without stopping: the request comes to them as a decision, and \
      its answer arrives as a message. kind collection with mode read (its records; scope {collection, where?}), append (add \
-     records) or snapshot (a copy once); kind memex with mode read (its knowledge; scope {kinds?}); kind operations with mode \
+     records; scope {collection}, from_realm may be its exact display name) or snapshot (a copy once); kind memex with mode \
+     read (its knowledge; scope {kinds?}); kind operations with mode \
      call (scope {methods: [\"memex.mail.draft\", …]}); kind workers with mode start (scope {template}; from_realm: the \
      template's, this realm's too) to start a template on the other workers, hosts or SSH targets it names, where \
      template_start otherwise runs only on this session's worker unless its same-realm Agents may start it approval allows more. \
-     Once allowed, give realm on records_* calls to reach the \
-     collection; memex searches include the granted knowledge, and granted operations run in the realm that owns them.",
+     Once append is allowed, use carbon6 operation collections.append_targets with input {target: destination} to find the \
+     granted name, write schema and realm ID. Give the realm ID on records_* calls; memex searches include the granted \
+     knowledge, and granted operations run in the realm that owns them.",
     json!({"type": "object", "properties": {
         "from_realm": {"type": "string", "description": "The realm whose data you need"},
         "kind": {"type": "string", "enum": ["collection", "memex", "operations", "workers"]},

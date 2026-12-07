@@ -209,6 +209,61 @@ pub async fn collection(st: &HeadState, from: &str, to: &str, name: &str, mode: 
     Ok((g.id, g.scope.get("where").filter(|w| w.is_object()).cloned()))
 }
 
+#[derive(serde::Serialize)]
+pub(crate) struct AppendTargets {
+    realm: String,
+    collections: Vec<AppendTarget>,
+}
+
+#[derive(serde::Serialize)]
+struct AppendTarget {
+    name: String,
+    schema: Value,
+}
+
+/// Resolve a destination only among realms with a live append permission for
+/// this caller. The join permits schema lookup only for the grant's exact
+/// collection; neither ordinary collection metadata nor records are read.
+pub(crate) async fn append_targets(st: &HeadState, to: &str, target: &str, by: &str) -> anyhow::Result<AppendTargets> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err(bad_request("specify the destination realm's ID or display name"));
+    }
+    let mut rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT r.id, c.name, c.schema, min(g.id) FROM grants g \
+         JOIN realms r ON r.id = g.from_realm \
+         JOIN collections c ON c.realm = g.from_realm AND c.name = json_extract(g.scope, '$.collection') \
+         WHERE g.to_realm = ?1 AND g.kind = 'collection' AND g.mode = 'append' AND g.state = 'active' \
+           AND (g.expires_at IS NULL OR g.expires_at > ?2) AND (r.id = ?3 OR r.name = ?3 COLLATE NOCASE) \
+         GROUP BY r.id, c.name, c.schema ORDER BY r.id, c.name",
+    )
+    .bind(to)
+    .bind(now_ms())
+    .bind(target)
+    .fetch_all(&st.store.pool)
+    .await?;
+    if rows.iter().any(|(realm, ..)| realm == target) {
+        rows.retain(|(realm, ..)| realm == target);
+    }
+    let Some((realm, ..)) = rows.first() else {
+        return Err(crate::forbidden(
+            "No active collection append target matches. Use grant_request with from_realm set to the destination, kind collection, \
+             mode append, and scope {\"collection\": \"<exact collection name>\"}. If you don't know the collection name, ask the user.",
+        ));
+    };
+    if rows.iter().any(|(other, ..)| other != realm) {
+        return Err(bad_request("more than one granted realm has that display name; use the destination realm ID"));
+    }
+    let realm = realm.clone();
+    let mut collections = Vec::with_capacity(rows.len());
+    for (_, name, schema, grant) in rows {
+        let schema = crate::schema::write_constraints(&serde_json::from_str(&schema)?);
+        record_use(st, &grant, by, &format!("append schema {name}")).await;
+        collections.push(AppendTarget { name, schema });
+    }
+    Ok(AppendTargets { realm, collections })
+}
+
 /// Realm `to`'s read grants on others' knowledge: (realm, kinds; empty:
 /// every kind but spam).
 pub async fn memex_reads(st: &HeadState, to: &str) -> Vec<(String, String, Vec<String>)> {
@@ -357,8 +412,17 @@ async fn snapshot(st: &HeadState, g: &api::Grant) -> anyhow::Result<()> {
 /// An agent asks for a grant: it waits as `requested`, and comes to you as
 /// a decision; allowing it puts it in force.
 pub async fn request(st: &HeadState, session_id: &str, realm: &str, p: &Value) -> anyhow::Result<Value> {
+    let from = p["from_realm"].as_str().unwrap_or_default();
+    let from_realm = if p["kind"] == "collection" && p["mode"] == "append" {
+        if p["scope"]["collection"].as_str().is_none_or(str::is_empty) {
+            return Err(bad_request("name the exact collection in scope: {\"collection\": name}"));
+        }
+        append_request_realm(st, realm, from.trim()).await?
+    } else {
+        from.to_owned()
+    };
     let g = api::GrantIn {
-        from_realm: p["from_realm"].as_str().unwrap_or_default().to_owned(),
+        from_realm,
         to_realm: realm.to_owned(),
         kind: p["kind"].as_str().unwrap_or_default().to_owned(),
         scope: p["scope"].clone(),
@@ -367,6 +431,26 @@ pub async fn request(st: &HeadState, session_id: &str, realm: &str, p: &Value) -
         note: p["why"].as_str().unwrap_or_default().to_owned(),
     };
     ask(st, &g, &format!("session:{session_id}")).await
+}
+
+/// Match a name the requester already knows while preparing an explicit
+/// approval. This is not a realm directory and never looks up the proposed
+/// collection: the request itself does not establish access to its metadata.
+async fn append_request_realm(st: &HeadState, own: &str, from: &str) -> anyhow::Result<String> {
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM realms WHERE id NOT IN (?2, ?3) AND (id = ?1 OR name = ?1 COLLATE NOCASE) \
+         ORDER BY (id = ?1) DESC LIMIT 2",
+    )
+    .bind(from)
+    .bind(own)
+    .bind(ROOT)
+    .fetch_all(&st.store.pool)
+    .await?;
+    match ids.as_slice() {
+        [id, ..] if id == from => Ok(id.clone()),
+        [id] => Ok(id.clone()),
+        _ => Err(bad_request("no unique destination realm matched; confirm its realm ID with the user")),
+    }
 }
 
 /// A grant asked for by `source` (a session, an app): requested, with a

@@ -90,7 +90,9 @@ records_tool!(
     "RecordsPut",
     Concurrency::Exclusive,
     "Adds a record to a collection (no id) or replaces one (its id, and the version you read). fields is the whole record and \
-     must match the collection's schema exactly: no fields it does not name, every required one, the right types. links names \
+     must match the collection's schema exactly: no fields it does not name, every required one, the right types. For an \
+     append grant to another realm, use carbon6 operation collections.append_targets with input {target: destination} to \
+     find the granted name, write schema and realm ID, then omit id to create the record. links names \
      things and items it is about (e.g. client:acme); labels are labels; derived_from names the evidence it came from \
      (item:<id> for a memex item, record:<collection>/<id> for a record), so others can check it. An app's collection is \
      written only by the app: use app_call for its operations.",

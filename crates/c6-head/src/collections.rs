@@ -366,6 +366,9 @@ pub async fn put(
             .fetch_optional(&mut *tx)
             .await?;
             if let Some(other) = clash {
+                if id.is_none() && by.split_whitespace().skip(1).any(|word| word.starts_with("grant:")) {
+                    return Err(bad_request(format!("{k} conflicts with a unique key")));
+                }
                 return Err(bad_request(format!("{k} {v} is already used by record {other}")));
             }
         }
