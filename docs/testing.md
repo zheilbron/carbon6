@@ -1443,8 +1443,11 @@ The new suite starts at the actual end (gap <4px), hit-tests a fully visible
 Message actions control without locator auto-scroll, then delivers one stream
 chunk between native down/up. It records press duration rather than imposing a
 machine-speed threshold, requires the real row action to open, and checks that
-following resumes. It uses the shared condition/deadline convention
-(`C6_TEST_DEADLINE_SECS`), not a shorter hard-coded dialog deadline.
+following resumes. The loopback fixture returns a normal disabled Keep going
+state; a malformed API response would add a composer error card and consume
+space needed for the prompt and initial reply on a short phone. The suite uses
+the shared condition/deadline convention (`C6_TEST_DEADLINE_SECS`), not a
+shorter hard-coded dialog deadline.
 Idle/stream activation runs in Full, Reduced and Off; lifecycle cases use Off.
 The Full stream case also records whether the initial stream's inverse glide is
 still active when the press begins, without imposing an animation-speed gate.

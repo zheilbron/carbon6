@@ -254,6 +254,11 @@ async function fixture(browser, origin, viewport, theme, motion, started, contex
     else if (p.endsWith('/settings/facets')) json = {};
     else if (p.endsWith('/attention')) json = { waiting: [], worth: [], elsewhere: [] };
     else if (p.endsWith('/sessions/parent')) json = { session: session('parent', state), worker_name: worker.name, worker_online: true, queued: [] };
+    // The normal session is not autonomous. The default [] is not a SessionIdle
+    // response; its parse-error card crowds the transcript on short phones.
+    else if (p.endsWith('/sessions/parent/keep-going') && request.method() === 'GET') {
+      json = { enabled: false, state: 'off', why: '', left: '' };
+    }
     else if (p.endsWith('/sessions/parent/suggestion')) {
       if (suggestion === null) return route.fulfill({ status: 204 });
       json = suggestion;
