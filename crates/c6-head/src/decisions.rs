@@ -1332,7 +1332,7 @@ async fn act(
         (Some("contract"), Some(_), Some(_)) => crate::project_contract::decided(st, d, option).await?,
         (Some("line"), Some(_), Some(_)) => crate::lines::decided(st, d, option).await?,
         (Some("agentop"), Some(_), Some(_)) => crate::agent_ops::decided(st, d, option).await?,
-        (Some("watch"), Some(_), Some(_)) => crate::watchers::decided(st, d, option).await?,
+        (Some("watch"), Some(_), Some(_)) => crate::watchers::decided(st, d, option, matches!(origin, AnswerOrigin::Human)).await?,
         (Some("workflow"), Some(run), Some(step)) => {
             if !crate::workflows::decide(st, run, step, option == Some("Go ahead")).await? {
                 return Err(bad_request("that step is not waiting any more"));

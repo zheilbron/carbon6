@@ -42,6 +42,9 @@ const DIGEST_CHARS: usize = 12_000;
 const DIFF_CHARS: usize = 12_000;
 /// What a watcher's notes may grow to.
 const MEMORY_CHARS: usize = 4_000;
+const RETRO_WEEKLY: &str = "retro-weekly";
+const WEEKLY_REALM_PREFIX: &str = "realm:";
+const WEEK_MS: i64 = 7 * 86_400_000;
 
 /// What runs now in this head: which watcher sessions are watchers', and
 /// which wakes are under way (with what came in meanwhile).
@@ -612,9 +615,9 @@ pub async fn session_ended(st: &HeadState, session_id: &str) {
     }
 }
 
-/// Asks for a wake of `watcher` on `key` (a session, or `*`): one at a
-/// time per watcher and key; what comes in while one runs is looked at
-/// after it.
+/// Asks for a wake of `watcher` on `key` (a session, `*`, or the weekly
+/// roll-up's realm): one at a time per watcher and key; what comes in
+/// while one runs is looked at after it.
 fn poke(st: &HeadState, watcher: &str, key: &str, forced: Vec<String>, message: Option<c6_proto::UserMessage>) {
     let Some(arc) = st.arc() else { return };
     let id = format!("{watcher}\u{1}{key}");
@@ -669,8 +672,16 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     if !d.enabled && message.is_none() && forced.is_empty() {
         return Ok(());
     }
-    let watched = if key == "*" { None } else { st.store.session(key).await? };
-    if key != "*" && watched.is_none() {
+    // Fan out the built-in roll-up, not the general `all` watcher scope.
+    // Keep its old `*` session in root; never reuse that transcript or memory
+    // for a realm, since its historical input included findings across realms.
+    let weekly_realm = if name == RETRO_WEEKLY && d.scope == "all" {
+        if key == "*" { Some(crate::realms::ROOT) } else { key.strip_prefix(WEEKLY_REALM_PREFIX) }
+    } else {
+        None
+    };
+    let watched = if key == "*" || weekly_realm.is_some() { None } else { st.store.session(key).await? };
+    if key != "*" && watched.is_none() && weekly_realm.is_none() {
         return Ok(());
     }
     if watched.as_ref().is_some_and(|s| s.incognito) {
@@ -684,7 +695,7 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     }
     let realm = match &watched {
         Some(w) => w.realm.clone(),
-        None => crate::realms::ROOT.to_owned(),
+        None => weekly_realm.unwrap_or(crate::realms::ROOT).to_owned(),
     };
     // A watcher that hasn't anything to say keeps no session for it.
     let existing = load(st, name, key).await?;
@@ -730,6 +741,7 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     let reason = if matched.is_empty() { "you wrote to it".to_owned() } else { matched.join(", ") };
     values.push(("reason", reason.clone()));
     let mut input_shown = String::new();
+    let mut weekly_notes = None;
     match d.name.as_str() {
         "improve" => {
             let groups = signal_groups(st, d.threshold.max(1)).await?;
@@ -743,19 +755,26 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
             input_shown = text.clone();
             values.push(("signals", text));
         }
-        "retro-weekly" => {
-            let text = week_findings(st).await?;
-            // A week with nothing found writes nothing (unless you asked).
-            if text.is_empty() && message.is_none() && !forced.iter().any(|f| f == "now") {
+        RETRO_WEEKLY if weekly_realm.is_some() => {
+            let text = week_findings(st, &realm).await?;
+            let (notes, presented) = notes_text(st, &realm, None).await;
+            // A realm with notes can review them even in a quiet week.
+            if text.is_empty() && presented.is_empty() && message.is_none() && !forced.iter().any(|f| f == "now") {
                 return Ok(());
             }
             input_shown = text.clone();
             values.push(("findings", if text.is_empty() { "(nothing this week)".into() } else { text }));
-            values.push(("notes", notes_text(st, &realm, None).await));
+            values.push(("notes", notes));
+            weekly_notes = Some(presented);
         }
         _ => {}
     }
     let s = state_for(st, &d, key, &realm, watched.as_ref()).await?;
+    if weekly_notes.is_some() {
+        let session_realm = crate::realms::of_session(st, &s.session_id).await?;
+        anyhow::ensure!(s.realm == realm && session_realm.as_deref() == Some(realm.as_str()),
+            "the weekly watcher session is not in its report's realm");
+    }
     let mut diff = String::new();
     if let Some(w) = &watched {
         // Wake reasons and the cursor describe the raw audit stream. The
@@ -772,7 +791,7 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
             w.user_labels().into_iter().chain(w.all_labels()).collect::<HashSet<_>>().into_iter().collect::<Vec<_>>().join(", "),
         ));
         values.push(("goal", goal(st, &w.id).await));
-        values.push(("notes", notes_text(st, &w.realm, Some(&w.all_labels())).await));
+        values.push(("notes", notes_text(st, &w.realm, Some(&w.all_labels())).await.0));
         let standards = crate::memory::enforced_by(st, &w.realm, &d.name, &w.all_labels()).await?;
         values.push((
             "standards",
@@ -872,7 +891,7 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     .await?;
     let mut notices = Vec::new();
     for f in &findings {
-        match act(st, &d, &s, watched.as_ref(), seq as i64, f).await {
+        match act(st, &d, &s, watched.as_ref(), seq as i64, f, weekly_notes.as_ref()).await {
             Ok(Some(n)) => notices.push(n),
             Ok(None) => {}
             Err(e) => notices.push(format!("couldn't act on a finding: {e:#}")),
@@ -967,7 +986,7 @@ async fn goal(st: &HeadState, session_id: &str) -> String {
 
 /// The memory notes sessions here get, with who wrote each (for lessons not
 /// to repeat them, and the weekly roll-up to find stale ones).
-async fn notes_text(st: &HeadState, realm: &str, labels: Option<&[String]>) -> String {
+async fn notes_text(st: &HeadState, realm: &str, labels: Option<&[String]>) -> (String, HashMap<String, String>) {
     let rows = sqlx::query(
         "SELECT id, fields, created_by FROM records WHERE collection = 'memory' AND realm = ? ORDER BY updated_at DESC LIMIT 200",
     )
@@ -976,6 +995,7 @@ async fn notes_text(st: &HeadState, realm: &str, labels: Option<&[String]>) -> S
     .await
     .unwrap_or_default();
     let mut out = Vec::new();
+    let mut presented = HashMap::new();
     for r in rows {
         let f: Value = serde_json::from_str(&r.get::<String, _>("fields")).unwrap_or(Value::Null);
         let scope = f["scope"].as_str().unwrap_or("");
@@ -985,15 +1005,18 @@ async fn notes_text(st: &HeadState, realm: &str, labels: Option<&[String]>) -> S
         {
             continue;
         }
+        let id: String = r.get("id");
+        let text = f["text"].as_str().unwrap_or("");
         out.push(format!(
-            "- [{}] ({}; by {}) {}",
-            r.get::<String, _>("id"),
+            "- [{id}] ({}; by {}) {text}",
             if scope.is_empty() { "every session" } else { scope },
             r.get::<String, _>("created_by"),
-            f["text"].as_str().unwrap_or("")
         ));
+        if labels.is_none() {
+            presented.insert(id, text.to_owned());
+        }
     }
-    if out.is_empty() { "(none)".into() } else { out.join("\n") }
+    (if out.is_empty() { "(none)".into() } else { out.join("\n") }, presented)
 }
 
 /// A session's uncommitted changes, from its worker (empty when it can't
@@ -1076,6 +1099,7 @@ async fn act(
     watched: Option<&SessionRow>,
     seq: i64,
     f: &Value,
+    weekly_notes: Option<&HashMap<String, String>>,
 ) -> anyhow::Result<Option<String>> {
     let kind = f["kind"].as_str().unwrap_or("note").to_owned();
     let may = |o: &str| d.outputs.iter().any(|x| x == o);
@@ -1179,24 +1203,29 @@ async fn act(
         "change" if may("change") => {
             let what = f["what"].as_str().unwrap_or("setting").to_owned();
             let change = f["change"].as_str().unwrap_or(&text).trim().to_owned();
-            let id =
-                record(st, d, s, watched, seq, &json!({"severity": severity, "text": format!("{what}: {change}")}), "change", "asked", "")
-                    .await?;
             let retire = if let ("memory", Some(note)) = (what.as_str(), f["id"].as_str())
+                && weekly_notes.is_none_or(|presented| presented.contains_key(note))
                 && memory_in_realm(st, &s.realm, note).await?
             {
                 Some(note)
             } else {
                 None
             };
-            let dec = ask_you(
-                st,
-                s,
-                id,
-                change_case(&what, &change, &text, &d.title, retire.is_some()),
-                json!({"what": "change", "kind": what, "change": change, "retire": retire}),
-            )
-            .await?;
+            if weekly_notes.is_some() && what == "memory" && retire.is_none() {
+                return Ok(None);
+            }
+            let id =
+                record(st, d, s, watched, seq, &json!({"severity": severity, "text": format!("{what}: {change}")}), "change", "asked", "")
+                    .await?;
+            let mut case = change_case(&what, &change, &text, &d.title, retire.is_some());
+            let mut context = json!({"what": "change", "kind": what, "change": change, "retire": retire});
+            if let Some(id) = retire
+                && let Some(note) = weekly_notes.and_then(|presented| presented.get(id))
+            {
+                case.details = format!("Memory note `{id}` in this realm:\n\n> {}\n\n{text}", note.replace('\n', "\n> "));
+                context["weekly_retirement"] = json!(true);
+            }
+            let dec = ask_you(st, s, id, case, context).await?;
             set_done(st, id, "asked", &format!("decision:{dec}")).await;
             Ok(Some(format!("Asked you about a change (decision {dec})")))
         }
@@ -1221,6 +1250,12 @@ async fn act(
                 .as_str()
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{} — {}", d.title, chrono::Utc::now().format("%Y-%m-%d")));
+            if weekly_notes.is_some() && s.realm == crate::realms::ROOT {
+                // Root has no document store. Do not put its report in home.
+                let report = json!({"severity": "info", "text": format!("{title}\n\n{markdown}")});
+                record(st, d, s, watched, seq, &report, "doc", "noted", "").await?;
+                return Ok(Some(format!("Recorded \"{title}\" as a root finding")));
+            }
             let n = api::docs::DocNew { kind: "doc".into(), title: title.clone(), markdown, ..Default::default() };
             // Root keeps no documents: a watcher over everything writes in home.
             let realm = if s.realm == crate::realms::ROOT { crate::realms::HOME } else { s.realm.as_str() };
@@ -1440,7 +1475,7 @@ async fn ask_you(st: &HeadState, s: &State, finding: i64, case: ReviewCase, cont
 }
 
 /// Your answer to a watcher's card (`watch:…`).
-pub async fn decided(st: &HeadState, d: &api::Decision, option: Option<&str>) -> anyhow::Result<()> {
+pub async fn decided(st: &HeadState, d: &api::Decision, option: Option<&str>, by_user: bool) -> anyhow::Result<()> {
     let c = &d.context;
     let finding = c["finding"].as_i64().unwrap_or(0);
     let realm = d.realm.clone();
@@ -1504,11 +1539,11 @@ pub async fn decided(st: &HeadState, d: &api::Decision, option: Option<&str>) ->
         }
         // `Allow` remains accepted for already-open cards using the old label.
         (Some("change"), Some(RETIRE_MEMORY | "Allow")) if c["retire"].is_string() => {
-            let id = c["retire"].as_str().unwrap_or_default();
-            if !memory_in_realm(st, &realm, id).await? {
-                anyhow::bail!("the memory note is no longer in this realm");
+            if c["weekly_retirement"].as_bool() == Some(true) && !by_user {
+                return Err(crate::forbidden("only the user may approve a weekly memory retirement"));
             }
-            crate::memory::delete(st, id).await?;
+            let id = c["retire"].as_str().unwrap_or_default();
+            crate::memory::delete_in_realm(st, id, &realm).await?;
             done = "retired".into();
         }
         (Some("change"), Some(AGREE_IN_SETTINGS | "Allow")) => {
@@ -1588,11 +1623,13 @@ async fn ledger_text(st: &HeadState, w: &SessionRow) -> String {
 
 // --- The weekly roll-up ------------------------------------------------------
 
-async fn week_findings(st: &HeadState) -> anyhow::Result<String> {
+async fn week_findings(st: &HeadState, realm: &str) -> anyhow::Result<String> {
     let rows = sqlx::query(
-        "SELECT watcher, severity, kind, text, done FROM watcher_findings WHERE at > ? AND watcher != 'retro-weekly' ORDER BY at",
+        "SELECT watcher, severity, kind, text, done FROM watcher_findings WHERE realm = ? AND at > ? AND watcher != ? ORDER BY at",
     )
-    .bind(now_ms() - 7 * 86_400_000)
+    .bind(realm)
+    .bind(now_ms() - WEEK_MS)
+    .bind(RETRO_WEEKLY)
     .fetch_all(&st.store.pool)
     .await?;
     Ok(rows
@@ -1609,6 +1646,24 @@ async fn week_findings(st: &HeadState) -> anyhow::Result<String> {
         })
         .collect::<Vec<_>>()
         .join("\n"))
+}
+
+/// The roll-up runs where there is something to review: notes or recent
+/// findings. A realm id from a finding is not a substitute for a live realm.
+async fn weekly_keys(st: &HeadState) -> anyhow::Result<Vec<String>> {
+    let realms: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM realms WHERE id IN (SELECT realm FROM records WHERE collection = ? \
+         UNION SELECT realm FROM watcher_findings WHERE at > ? AND watcher != ?) ORDER BY id",
+    )
+    .bind(crate::lists::MEMORY)
+    .bind(now_ms() - WEEK_MS)
+    .bind(RETRO_WEEKLY)
+    .fetch_all(&st.store.pool)
+    .await?;
+    Ok(realms
+        .into_iter()
+        .map(|realm| if realm == crate::realms::ROOT { "*".into() } else { format!("{WEEKLY_REALM_PREFIX}{realm}") })
+        .collect())
 }
 
 // --- carbon6's own failures --------------------------------------------------
@@ -1921,19 +1976,25 @@ pub fn command(st: &HeadState, cmd: c6_proto::SessionCommand) {
 /// whole scope. Returns once the wake is done.
 pub async fn run_now(st: &HeadState, name: &str, session: Option<&str>) -> anyhow::Result<()> {
     let d = def(st, name).await.ok_or_else(|| not_found("no such watcher"))?;
-    let key = match (d.scope.as_str(), session) {
-        ("session", Some(s)) => s.to_owned(),
+    let keys = match (d.scope.as_str(), session) {
+        ("session", Some(s)) => vec![s.to_owned()],
         ("session", None) => return Err(bad_request("this watcher follows sessions: say which")),
-        _ => "*".to_owned(),
+        _ if name == RETRO_WEEKLY => weekly_keys(st).await?,
+        _ => vec!["*".to_owned()],
     };
-    if st.store.is_incognito(&key) {
-        return Err(bad_request("watchers cannot follow incognito sessions"));
+    // Finish the other realms even if one cannot run (for example, no model
+    // available there). Report the first failure back to the administrator.
+    let mut failure = None;
+    for key in keys {
+        if st.store.is_incognito(&key) {
+            return Err(bad_request("watchers cannot follow incognito sessions"));
+        }
+        if let Err(e) = wake(st, name, &key, &["now".to_owned()], None).await {
+            let e = if e.downcast_ref::<crate::UserError>().is_some() { e } else { bad_request(format!("{e:#}")) };
+            failure.get_or_insert(e);
+        }
     }
-    // What went wrong is the answer: you asked for this wake.
-    wake(st, name, &key, &["now".to_owned()], None).await.map_err(|e| match e.downcast_ref::<crate::UserError>() {
-        Some(_) => e,
-        None => bad_request(format!("{e:#}")),
-    })
+    failure.map_or(Ok(()), Err)
 }
 
 pub async fn findings(st: &HeadState, q: &api::watchers::FindingsQuery, realm: Option<&str>) -> anyhow::Result<Vec<Finding>> {
@@ -1984,6 +2045,19 @@ pub async fn of_session(st: &HeadState, session_id: &str) -> anyhow::Result<Sess
 
 // --- Start, and the schedule ------------------------------------------------------
 
+/// Never-woken watchers become due one period after the head first saw
+/// them on, not on startup. Keep that time across restarts.
+async fn first_on(st: &HeadState, name: &str) -> i64 {
+    let key = format!("watchers.first_on.{name}");
+    if let Some(t) = st.store.setting(&key).await.ok().flatten().and_then(|v| v.parse().ok()) {
+        t
+    } else {
+        let t = now_ms();
+        let _ = st.store.set_setting(&key, &t.to_string()).await;
+        t
+    }
+}
+
 /// Takes up where watchers were: knows their sessions again, wakes those
 /// whose sessions moved while the head was down, and runs the scheduled
 /// ones when due.
@@ -1992,7 +2066,8 @@ pub fn spawn(st: std::sync::Arc<HeadState>) {
         let rows: Vec<(String, String, String, bool)> = sqlx::query_as(concat!(
             "SELECT w.watcher, w.key, w.session_id, COALESCE(s.last_seq > w.position, 0) \
              FROM watcher_state w LEFT JOIN sessions s ON s.id = w.key \
-             WHERE w.ended_at IS NULL AND w.session_id != '' AND (w.key = '*' OR (s.id IS NOT NULL AND ",
+             WHERE w.ended_at IS NULL AND w.session_id != '' AND \
+             (w.key = '*' OR (w.watcher = 'retro-weekly' AND w.key LIKE 'realm:%') OR (s.id IS NOT NULL AND ",
             crate::sessions::background_session_sql!(),
             "))",
         ))
@@ -2035,34 +2110,40 @@ pub fn spawn(st: std::sync::Arc<HeadState>) {
                 } else if d.wakes.iter().any(|w| w == "daily") {
                     86_400_000
                 } else if d.wakes.iter().any(|w| w == "weekly") {
-                    7 * 86_400_000
+                    WEEK_MS
                 } else {
                     continue;
                 };
-                let mut last: i64 = sqlx::query_scalar("SELECT last_wake_at FROM watcher_state WHERE watcher = ? AND key = '*'")
-                    .bind(&d.name)
-                    .fetch_optional(&st.store.pool)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0);
-                // Never woken: a period from when this head first had it
-                // on, not at once (kept, so restarts don't put it off).
-                if last == 0 {
-                    let key = format!("watchers.first_on.{}", d.name);
-                    last = match st.store.setting(&key).await.ok().flatten().and_then(|v| v.parse().ok()) {
-                        Some(t) => t,
-                        None => {
-                            let _ = st.store.set_setting(&key, &now_ms().to_string()).await;
-                            now_ms()
-                        }
-                    };
-                }
-                if now_ms() - last < period {
-                    continue;
-                }
                 let reason = d.wakes.iter().find(|w| matches!(w.as_str(), "hourly" | "daily" | "weekly")).cloned().unwrap_or_default();
-                poke(&st, &d.name, "*", vec![reason], None);
+                let keys = if d.name == RETRO_WEEKLY {
+                    match weekly_keys(&st).await {
+                        Ok(keys) => keys,
+                        Err(e) => {
+                            warn!(watcher = %d.name, "could not find realms for the roll-up: {e:#}");
+                            continue;
+                        }
+                    }
+                } else {
+                    vec!["*".to_owned()]
+                };
+                if keys.is_empty() {
+                    first_on(&st, &d.name).await;
+                }
+                for key in keys {
+                    let last: i64 = sqlx::query_scalar("SELECT last_wake_at FROM watcher_state WHERE watcher = ? AND key = ?")
+                        .bind(&d.name)
+                        .bind(&key)
+                        .fetch_optional(&st.store.pool)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or(0);
+                    let last = if last == 0 { first_on(&st, &d.name).await } else { last };
+                    if now_ms() - last < period {
+                        continue;
+                    }
+                    poke(&st, &d.name, &key, vec![reason.clone()], None);
+                }
             }
         }
     });

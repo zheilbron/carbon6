@@ -202,7 +202,8 @@ Steps 1–5 are built. Step 6 (moving the work and project notes, suggestions, n
     - From now on: a memory note with `enforced_by: review`, and a task card for a mechanical check when the model said one could check it.
   - **Changes** to a prompt, policy or routing rule: a card. Allow records your agreement; the watcher doesn't edit those settings itself. A memory note to retire is deleted on Allow.
   - **Task cards** start from the watched session. The improvement watcher's start from the newest session in a carbon6 checkout, else its own session.
-  - **Documents** (the weekly retrospective) go to home when the watcher's realm is root.
+  - **Weekly retrospective:** each realm with memory notes or recent findings gets its own wake, using only that realm's notes, findings and watcher history. Its report and retirement cards stay there. Root has no documents, so its report is a root-only finding. Only your approval retires a note, and only in the realm that owns it.
+  - Other watchers' documents go to home when the watcher's realm is root.
 - **Standards.** Memory notes gained `enforced_by` (kept when an edit doesn't say). The review watcher's prompt gets the notes in the session's realm whose `enforced_by` names it and whose scope matches the session.
 - **Review** reads the session's uncommitted changes from its worker (`git.diff`) along with the digest. After a commit the diff is empty, so the digest's tool calls carry what was changed.
 - **The decisions ledger** is one document per project (else per realm), made on first use and put on the project as notes. The consistency watcher appends a line per new decision, and tells sessions that go against an entry.
@@ -216,7 +217,7 @@ Steps 1–5 are built. Step 6 (moving the work and project notes, suggestions, n
   - All are grouped by their message with ids and numbers taken out (`watch_signals`), without a model.
   - Hourly, or when you run it, only groups at or over `threshold` that grew since it last looked go to the model.
 - **The schedule.** Every minute the head runs the watchers over everything (scope `all`) that are due: hourly, daily or weekly, counted from their last wake. One that never woke is due a period after the head first had it on (the setting `watchers.first_on.<name>`), not at once, so a weekly roll-up doesn't run at every fresh start.
-  - One with nothing new skips without a model call: the weekly roll-up with no findings, the improvement watcher with no grown groups.
+  - One with nothing to review skips without a model call: the weekly roll-up in a realm with no notes or findings, the improvement watcher with no grown groups.
   - On start, the head knows its watchers' sessions again and wakes those whose sessions moved while it was down.
 - **Lifetime.** Archiving a session ends its watchers. Those that wake on `session_end` take a last turn first, then their sessions are archived. Archiving a watcher's session stops it following.
 - **Out of the session list.** Watcher sessions are left out of the session list. Per-session ones open from the Glance; all of them from Settings → Watchers' findings.

@@ -126,8 +126,24 @@ async fn realm_of(st: &HeadState, id: &str) -> anyhow::Result<Option<String>> {
 }
 
 pub async fn delete(st: &HeadState, id: &str) -> anyhow::Result<()> {
-    let realm = realm_of(st, id).await?.ok_or_else(|| not_found("no such note"))?;
+    delete_with_owner(st, id, None).await
+}
+
+/// A watcher approval is bound to its own realm. Check the owner in the
+/// same write transaction that deletes the note.
+pub(crate) async fn delete_in_realm(st: &HeadState, id: &str, realm: &str) -> anyhow::Result<()> {
+    delete_with_owner(st, id, Some(realm)).await
+}
+
+async fn delete_with_owner(st: &HeadState, id: &str, expected: Option<&str>) -> anyhow::Result<()> {
     let mut tx = st.store.pool.begin_with("BEGIN IMMEDIATE").await?;
+    let realm: String = sqlx::query_scalar("SELECT realm FROM records WHERE collection = ? AND id = ?")
+        .bind(MEMORY)
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .filter(|realm: &String| expected.is_none_or(|expected| realm == expected))
+        .ok_or_else(|| not_found("no such note"))?;
     remove(&mut tx, id, &crate::agent_ops::by("you")).await?;
     tx.commit().await?;
     if crate::memex::has_memex(&realm) {
