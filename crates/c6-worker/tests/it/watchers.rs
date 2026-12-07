@@ -432,13 +432,16 @@ async fn weekly_retrospective_keeps_notes_findings_reports_and_retirement_in_the
     let other = token(B).await.unwrap().token.unwrap();
     let findings = env.findings("retro-weekly").await;
     for (i, (realm, marker)) in [(A, A_NOTE), (B, B_NOTE)].into_iter().enumerate() {
-        let report = findings.iter().find(|f| f.kind == "doc" && f.text == format!("Report {i}")).unwrap();
-        let id = report.reference.strip_prefix("doc:").unwrap();
+        let report = findings
+            .iter()
+            .find(|f| f.kind == "doc" && f.text == format!("Report {i}"))
+            .unwrap_or_else(|| panic!("missing report for {realm}: {findings:?}"));
+        let id = report.reference.strip_prefix("doc:").unwrap_or_else(|| panic!("report has no document reference: {report:?}"));
         let doc: Value = env.get(&format!("docs/{id}/read?realm={realm}&view=markdown")).await;
-        assert!(doc["markdown"].as_str().unwrap().contains(marker), "{doc}");
+        assert!(doc["tabs"][0]["markdown"].as_str().is_some_and(|markdown| markdown.contains(marker)), "report in {realm}: {doc}");
         let unauthorized = if realm == A { &other } else { &owner };
         let denied = env.http.get(format!("{}/docs/{id}?realm={realm}", env.api)).bearer_auth(unauthorized).send().await.unwrap();
-        assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+        assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN, "{}", denied.text().await.unwrap());
     }
     assert!(findings.iter().any(|f| f.kind == "doc" && f.text.contains(ROOT_NOTE) && !f.reference.starts_with("doc:")));
     let home_docs: Vec<Value> = env.get("docs?realm=home").await;
@@ -451,10 +454,11 @@ async fn weekly_retrospective_keeps_notes_findings_reports_and_retirement_in_the
     assert_eq!(retire.realm, A);
     assert_eq!(retire.context["retire"], notes[0].id.as_str());
     let path = format!("{}/decisions/{}", env.api, retire.id);
-    assert_eq!(env.http.get(&path).bearer_auth(&other).send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
+    let denied = env.http.get(&path).bearer_auth(&other).send().await.unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::NOT_FOUND, "{}", denied.text().await.unwrap());
     let approval = json!({"option": "Retire memory note"});
     let denied = env.http.post(format!("{path}/answer")).bearer_auth(&owner).json(&approval).send().await.unwrap();
-    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN, "{}", denied.text().await.unwrap());
     let current: Vec<c6_api::Memory> = env.get("memories").await;
     assert!(current.iter().any(|n| n.id == notes[0].id), "no retirement before user approval");
     let approved = env.http.post(format!("{path}/answer")).header("x-c6-realm", A).json(&approval).send().await.unwrap();
