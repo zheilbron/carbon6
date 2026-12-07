@@ -2314,21 +2314,26 @@ mod tests {
 
     #[test]
     fn selected_preflight_trusts_dubious_checkout() {
-        // Run in a separate process: never change the shared test process's
-        // environment while other tests may be issuing Git commands.
+        // Set up the clone and linked worktree with ordinary ownership. A
+        // local clone can check the source's .git directory before preflight
+        // gets a chance to supply trust. Only simulate ownership in the child.
         const CHILD: &str = "C6_TEST_DUBIOUS_MOVE_CHILD";
-        if std::env::var_os(CHILD).is_none() {
+        let Some(root) = std::env::var_os(CHILD) else {
+            let t = tempfile::tempdir().unwrap();
+            let (_, _, _, destination) = selected_repositories(t.path());
+            let linked = t.path().join("linked");
+            git(&destination, &["worktree", "add", "-b", "linked-test", linked.to_str().unwrap()]).unwrap();
             let output = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "move_files::tests::selected_preflight_trusts_dubious_checkout", "--nocapture"])
-                .env(CHILD, "1")
+                .env(CHILD, t.path())
                 .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
             return;
-        }
-        let t = tempfile::tempdir().unwrap();
-        let (_, to, source, destination) = selected_repositories(t.path());
+        };
+        let root = Path::new(&root);
+        let (to, source, destination) = (root.join("to"), root.join("source"), root.join("destination"));
         let baseline = Command::new("git")
             .env("LC_ALL", "C")
             .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -2347,8 +2352,7 @@ mod tests {
         assert_eq!(target.selected.unwrap().cwd, destination.canonicalize().unwrap());
         // Linked worktrees need trust for both the administrative and common
         // directories, not only their .git file's containing folder.
-        let linked = t.path().join("linked");
-        git(&destination, &["worktree", "add", "-b", "linked-test", linked.to_str().unwrap()]).unwrap();
+        let linked = root.join("linked");
         preflight_selected(&descriptor, &to, Uuid::now_v7(), &serde_json::json!({"cwd": linked})).unwrap();
     }
 
