@@ -11693,6 +11693,189 @@ mod spec_generation_tests {
         assert!(!events.iter().any(|event| matches!(&event.kind, Some(session_event::Kind::TurnStarted(_)))));
     }
 
+    struct LazySpecFixture {
+        _dir: tempfile::TempDir,
+        manager: SessionManager,
+        head: c6_link::Receiver<c6_proto::WorkerMsg>,
+    }
+
+    impl LazySpecFixture {
+        async fn new(queue_turn: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = Arc::new(Journal::open(&dir.path().join("journal.db")).await.unwrap());
+            let mut manager = SessionManager::new(journal, Arc::new(HeadLink::default()), dir.path().join("worktrees"));
+            manager.launch_pressure = Arc::new(crate::resource_pressure::Gate::immediate(crate::ResourceMeasurement::default));
+            manager.await_initial_specs();
+            manager.configure_lazy(true, 1);
+            manager
+                .handle(SessionCommand {
+                    command_id: "create-fenced".into(),
+                    session_id: "fenced".into(),
+                    kind: Some(session_command::Kind::Create(CreateSession {
+                        cwd: dir.path().display().to_string(),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            if queue_turn {
+                manager
+                    .handle(SessionCommand {
+                        command_id: "queued-input".into(),
+                        session_id: "fenced".into(),
+                        kind: Some(session_command::Kind::Input(c6_proto::UserInput {
+                            text: "wait for the head".into(),
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+            }
+            barrier(&manager, "startup-offline").await;
+            if queue_turn {
+                assert_queued_without_a_turn(&manager).await;
+            }
+            Self::probe(&manager).await;
+            tokio::time::pause();
+            let (tx, head) = crate::link::WorkerTx::new();
+            manager.link.connected(tx);
+            manager.configure_lazy(true, 1);
+            Self { _dir: dir, manager, head }
+        }
+
+        async fn pull(&self) -> c6_proto::SpecPull {
+            c6_testkit::within("the next configuration pull", async {
+                while let Some(msg) = self.head.next().await {
+                    if let Some(c6_proto::worker_msg::Msg::SpecPull(pull)) = msg.msg {
+                        assert_eq!(pull.session_id, "fenced");
+                        return pull;
+                    }
+                }
+                panic!("head link closed before the next configuration pull");
+            })
+            .await
+        }
+
+        fn reply(&self, pull: c6_proto::SpecPull, rev: u64, error: &str) {
+            self.manager.link.on_spec_reply(c6_proto::SpecReply {
+                request_id: pull.request_id,
+                session_id: pull.session_id,
+                rev,
+                error: error.into(),
+                digest: "current".into(),
+                ..Default::default()
+            });
+        }
+
+        async fn refuse(&self, pull: c6_proto::SpecPull, rev: u64) {
+            self.reply(pull, rev, "waiting for the session's Started event");
+            self.sync_reply().await;
+        }
+
+        async fn sync_reply(&self) {
+            // The pull task enqueues its result before dropping its permit.
+            // Cross both the permit and mailbox boundaries, without ticking
+            // the clock, before advancing time or changing the configuration.
+            let permits = self.manager.pulls.acquire_many(CONCURRENT_PULLS as u32);
+            drop(c6_testkit::within("the pull to return all permits", permits).await.unwrap());
+            for _ in 0..2 {
+                Self::probe(&self.manager).await;
+            }
+        }
+
+        async fn probe(manager: &SessionManager) {
+            let (reply, ack) = tokio::sync::oneshot::channel();
+            manager.live("fenced").unwrap().send(ActorMsg::HealthProbe(reply)).unwrap();
+            c6_testkit::within("the spec actor's mailbox barrier", ack).await.unwrap();
+        }
+
+        async fn pull_after(&self, millis: u64) -> c6_proto::SpecPull {
+            let start = tokio::time::Instant::now();
+            let pull = self.pull().await;
+            let elapsed = start.elapsed();
+            let expected = Duration::from_millis(millis);
+            // Tokio rounds sleeps up to its next millisecond tick.
+            assert!(
+                (expected..=expected + Duration::from_millis(1)).contains(&elapsed),
+                "next pull after {elapsed:?}, expected {expected:?}"
+            );
+            pull
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_spec_refusals_back_off_until_the_waiting_turn_can_start() {
+        let f = LazySpecFixture::new(true).await;
+        let mut pull = f.pull_after(0).await;
+        for delay in [25, 50, 100, 200, 400, 800, 1_600, 3_200, 5_000, 5_000] {
+            f.refuse(pull, 1).await;
+            assert!(!f.manager.actors.lock().unwrap().get("fenced").unwrap().running.load(Ordering::SeqCst));
+            pull = f.pull_after(delay).await;
+        }
+        f.reply(pull, 1, "");
+        f.sync_reply().await;
+        assert!(f.manager.actors.lock().unwrap().get("fenced").unwrap().running.load(Ordering::SeqCst));
+        // The next wait is real SQLite I/O, not a retry timer. There's no
+        // model behind this fake head; release any pending credential lookup.
+        f.manager.link.disconnected();
+        f.manager.link.stop_credentials();
+        tokio::time::resume();
+        c6_testkit::eventually("the accepted configuration to release the turn", async || {
+            let events = f.manager.journal.events_after("fenced", 0, u32::MAX).await.unwrap();
+            events.iter().any(|e| matches!(e.kind, Some(session_event::Kind::TurnStarted(_)))).then_some(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn lazy_spec_backoff_resets_on_revision_and_reattach() {
+        let mut f = LazySpecFixture::new(false).await;
+        let pull = f.pull_after(0).await;
+        f.refuse(pull, 1).await;
+        let pull = f.pull_after(25).await;
+        f.refuse(pull, 1).await; // old deadline is now 50 ms away
+        tokio::time::advance(Duration::from_millis(40)).await;
+        f.manager.config_changed(2);
+        let pull = f.pull_after(0).await;
+        f.refuse(pull, 2).await;
+        let pull = f.pull_after(25).await; // the old timer would wake after only 10 ms
+        f.refuse(pull, 2).await;
+
+        f.manager.link.disconnected();
+        f.manager.await_initial_specs();
+        let (tx, head) = crate::link::WorkerTx::new();
+        f.head = head;
+        f.manager.link.connected(tx);
+        f.manager.configure_lazy(true, 2);
+        let pull = f.pull_after(0).await;
+        f.refuse(pull, 2).await;
+        let _ = f.pull_after(25).await;
+    }
+
+    #[tokio::test]
+    async fn a_session_can_stop_while_waiting_to_retry_its_lazy_spec() {
+        let f = LazySpecFixture::new(false).await;
+        let pull = f.pull_after(0).await;
+        f.refuse(pull, 1).await;
+        let actor = f.manager.live("fenced").unwrap();
+        // FreezeMove does real SQLite I/O. Keep the virtual backoff pending
+        // through that I/O; otherwise Tokio could jump over it automatically.
+        let clock = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async {
+            loop {
+                tokio::task::yield_now().await;
+            }
+        }));
+        f.manager.freeze_for_move("fenced", 0, "move-fenced").await.unwrap();
+        c6_testkit::within("the released actor to stop", actor.closed()).await;
+        drop(clock);
+        tokio::time::advance(Duration::from_secs(6)).await;
+        while let Some(msg) = f.head.try_next() {
+            assert!(!matches!(msg.msg, Some(c6_proto::worker_msg::Msg::SpecPull(_))), "a stopped session must not pull again");
+        }
+    }
+
     #[tokio::test]
     async fn reconnect_requires_the_actors_generation_marker_before_dispatch() {
         let dir = tempfile::tempdir().unwrap();
