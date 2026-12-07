@@ -699,7 +699,7 @@ async fn revise(st: &HeadState, d: &api::Decision, input: &Value) -> anyhow::Res
     // merge the editable fields back into the original stored context.
     let raw: String = sqlx::query_scalar("SELECT context FROM decisions WHERE id = ?").bind(d.id).fetch_one(&mut *tx).await?;
     let mut context: Value = serde_json::from_str(&raw)?;
-    for field in ["prompt", "worktree", "labels", "discussion"] {
+    for field in ["prompt", "worktree", "worktree_default", "labels", "discussion"] {
         if next.context[field] != d.context[field] {
             context
                 .as_object_mut()
