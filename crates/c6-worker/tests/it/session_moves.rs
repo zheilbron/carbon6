@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, Weak};
 
-use c6_api::{ContentBlock, Event, EventKind, Session, SessionDetail, SessionStatus, TurnEndReason};
+use c6_api::{ContentBlock, Decision, Event, EventKind, Session, SessionDetail, SessionStatus, TurnEndReason};
 use c6_core::WorkerId;
 use c6_head::HeadConfig;
 use c6_proto::{SessionEvent, SessionEventBatch, TurnStarted, UserMessage, session_event};
@@ -1412,6 +1412,134 @@ async fn same_worker_target_changes_folder_and_creates_worktree_in_one_command()
     let history = env.placements(&started.id).await;
     assert_eq!(history.len(), 2);
     assert_eq!(history[0]["cwd"], to.cwd);
+}
+
+const TASK_PROMPT: &str = "Write the task result in task-result.txt";
+
+async fn propose_placement_card(env: &Env, session: &str, worktree: Option<bool>) -> Decision {
+    let mut params = json!({"title": "Write the result", "prompt": TASK_PROMPT});
+    if let Some(worktree) = worktree {
+        params["worktree"] = json!(worktree);
+    }
+    let card = c6_head::decisions::task_card(&env.head().state, session, "task_propose", &params).await.unwrap();
+    env.get(&format!("decisions/{}", card["id"])).await
+}
+
+async fn answer_placement_card(env: &Env, card: &Decision, option: &str) -> (StatusCode, String) {
+    env.post(&format!("decisions/{}/answer", card.id), json!({"option": option})).await
+}
+
+async fn start_placement_card(env: &Env, card: &Decision, option: &str) -> Session {
+    env.script(TASK_PROMPT, "printf result > task-result.txt", "The task result is ready.");
+    env.mock.push_about("Start session: task card", Reply::Text("Noted.".into()));
+    let (status, text) = answer_placement_card(env, card, option).await;
+    assert!(status.is_success(), "start task card: {status}: {text}");
+    let decision: Decision = serde_json::from_str(&text).unwrap();
+    assert_eq!(decision.state, "answered");
+    let child = &decision.sessions[0];
+    let session = eventually("the task session to start or report a startup failure", async || {
+        let session = env.detail(child).await.session;
+        (session.status != SessionStatus::Starting).then_some(session)
+    })
+    .await;
+    assert_ne!(session.status, SessionStatus::Failed, "the task must start from the current placement: {:?}", session.error);
+    env.ended(child, 1).await;
+    env.detail(child).await.session
+}
+
+async fn assert_isolated_card_start(env: &Env, card: &Decision, worker: &TestWorker, repo: &Path, proposing_cwd: &Path) {
+    let head = git(repo, &["rev-parse", "HEAD"]);
+    let branch = git(repo, &["branch", "--show-current"]);
+    let child = start_placement_card(env, card, "Start it").await;
+    let place = env.placements(&child.id).await;
+    assert_eq!(child.worker_id, worker.id, "the task must use the current worker");
+    assert_eq!(place[0]["repo_root"].as_str().map(Path::new), Some(repo), "the task must use the current repository");
+    assert!(place[0]["worktree_branch"].as_str().is_some_and(|s| !s.is_empty()));
+    let cwd = Path::new(&child.cwd);
+    assert_ne!(cwd, repo);
+    assert_ne!(cwd, proposing_cwd);
+    assert_eq!(git(cwd, &["rev-parse", "HEAD"]), head);
+    assert_eq!(std::fs::read_to_string(cwd.join("task-result.txt")).unwrap(), "result");
+    assert!(!proposing_cwd.join("task-result.txt").exists());
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(repo, &["branch", "--show-current"]), branch);
+    assert!(git(repo, &["status", "--porcelain=v1"]).is_empty(), "the source checkout must stay clean");
+}
+
+#[tokio::test]
+async fn task_card_defaults_to_worktree_after_scratch_move() {
+    let env = Env::new().await;
+    let (_, repo, _) = repositories(&env);
+    let prompt = "Begin in scratch before choosing a repository";
+    env.mock.push_about(prompt, Reply::Text("Ready to move.".into()));
+    let proposer = env.start(&env.source, None, prompt).await;
+    env.ended(&proposer.id, 1).await;
+    let before = env.placements(&proposer.id).await;
+    let command = env.request_move(&proposer.id, json!({"kind": "target", "expected_place_seq": before[0]["seq"],
+        "worker": env.source.id, "cwd": repo, "worktree": {"branch": "proposer-worktree"}})).await;
+    let cwd = eventually("the same-worker move to commit", async || {
+        env.events(&proposer.id).await.into_iter().find_map(|event| match event.kind {
+            EventKind::PlaceChanged { command_id, to, .. } if command_id == command => Some(to.cwd),
+            _ => None,
+        })
+    })
+    .await;
+    let card = propose_placement_card(&env, &proposer.id, None).await;
+    assert_eq!(card.context["worktree"], true, "the worktree default must follow the move");
+    assert_isolated_card_start(&env, &card, &env.source, &repo, Path::new(&cwd)).await;
+}
+
+#[tokio::test]
+async fn task_card_proposed_before_move_starts_on_new_worker_in_new_repository() {
+    let env = Env::new().await;
+    let (_, _, repo) = repositories(&env);
+    let prompt = "Begin in scratch and suggest a task before moving";
+    env.mock.push_about(prompt, Reply::Text("Ready to move.".into()));
+    let proposer = env.start(&env.source, None, prompt).await;
+    env.ended(&proposer.id, 1).await;
+    let card = propose_placement_card(&env, &proposer.id, Some(true)).await;
+    let before = env.placements(&proposer.id).await;
+    let (moved, _) = env.moved(&proposer.id, json!({"kind": "target", "expected_place_seq": before[0]["seq"],
+        "worker": env.target.id, "cwd": repo}), &env.target).await;
+    assert_eq!(Path::new(&moved.cwd), repo);
+    assert_isolated_card_start(&env, &card, &env.target, &repo, &repo).await;
+}
+
+#[tokio::test]
+async fn task_card_from_unmoved_worktree_creates_a_separate_worktree() {
+    let env = Env::new().await;
+    let (_, repo, _) = repositories(&env);
+    let prompt = "Start directly in an isolated repository worktree";
+    env.mock.push_about(prompt, Reply::Text("Ready to suggest a task.".into()));
+    let (status, text) = env.post("sessions", json!({"worker_id": env.source.id, "cwd": repo, "connection_id": env.connection,
+        "model": "m", "prompt": prompt, "worktree": true})).await;
+    assert!(status.is_success(), "create worktree proposer: {status}: {text}");
+    let proposer: Session = serde_json::from_str(&text).unwrap();
+    env.ended(&proposer.id, 1).await;
+    let proposer = env.detail(&proposer.id).await.session;
+    let card = propose_placement_card(&env, &proposer.id, None).await;
+    assert_eq!(card.context["worktree"], true);
+    assert_isolated_card_start(&env, &card, &env.source, &repo, Path::new(&proposer.cwd)).await;
+}
+
+#[tokio::test]
+async fn task_card_non_git_worktree_is_refused_before_creation_and_can_start_plain() {
+    let env = Env::new().await;
+    let prompt = "Suggest a task from a non-Git folder";
+    env.mock.push_about(prompt, Reply::Text("Ready to suggest a task.".into()));
+    let proposer = env.start(&env.source, None, prompt).await;
+    env.ended(&proposer.id, 1).await;
+    let proposer = env.detail(&proposer.id).await.session;
+    let card = propose_placement_card(&env, &proposer.id, Some(true)).await;
+    let before = env.get::<Vec<Session>>("sessions").await.len();
+    let (status, text) = answer_placement_card(&env, &card, "Start it").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "refuse a worktree request before creating a session: {text}");
+    assert!(text.contains("not a Git repository"), "{text}");
+    assert_eq!(env.get::<Vec<Session>>("sessions").await.len(), before);
+    assert_eq!(env.get::<Decision>(&format!("decisions/{}", card.id)).await.state, "open");
+    let child = start_placement_card(&env, &card, "Start without worktree").await;
+    assert_eq!(child.cwd, proposer.cwd);
+    assert_eq!(std::fs::read_to_string(Path::new(&child.cwd).join("task-result.txt")).unwrap(), "result");
 }
 
 #[tokio::test]
