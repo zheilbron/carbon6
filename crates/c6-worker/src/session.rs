@@ -77,7 +77,9 @@ struct LivenessSent {
 
 /// Concurrent configuration pulls per worker.
 const CONCURRENT_PULLS: usize = 4;
-/// How soon a failed configuration pull is retried.
+/// Retry quickly while a new session's Started event is being ingested,
+/// but back off if the head keeps refusing the check.
+const SPEC_PULL_FIRST_RETRY: Duration = Duration::from_millis(25);
 const SPEC_PULL_RETRY: Duration = Duration::from_secs(5);
 
 /// The notice settings in a configuration snapshot, applied at once rather
@@ -397,8 +399,8 @@ pub(crate) enum ActorMsg {
     /// session's configuration before its next turn (lazy_specs_v1).
     Revalidate,
     /// What the head said about this session's configuration, for the
-    /// attach generation that asked.
-    SpecPulled(u64, Box<Result<c6_proto::SpecReply, String>>),
+    /// attach generation and configuration revision that asked.
+    SpecPulled((u64, u64), Box<Result<c6_proto::SpecReply, String>>),
     /// Queued after a pulled snapshot's messages: the session is checked
     /// against (generation, revision), with this snapshot digest.
     SpecValidated(u64, u64, String),
@@ -4724,10 +4726,13 @@ fn recover_rewind_queue(
 }
 
 impl Actor {
+    fn spec_check_key(&self) -> (u64, u64) {
+        (self.manager.config_generation.load(Ordering::SeqCst), self.manager.config_rev.load(Ordering::SeqCst))
+    }
+
     fn spec_ready(&self) -> bool {
         if self.manager.lazy.load(std::sync::atomic::Ordering::SeqCst) {
-            let generation = self.manager.config_generation.load(std::sync::atomic::Ordering::SeqCst);
-            let rev = self.manager.config_rev.load(std::sync::atomic::Ordering::SeqCst);
+            let (generation, rev) = self.spec_check_key();
             return self.validated.is_some_and(|(g, r)| g == generation && r >= rev);
         }
         self.config_ready
@@ -4738,7 +4743,7 @@ impl Actor {
     /// lazy_specs_v1: asks the head for this session's configuration if it
     /// has not been checked against the current attach and revision. The
     /// answer comes back as `SpecPulled`; only this session waits for it.
-    fn pull_spec_if_stale(&mut self, imported_history: bool) {
+    fn pull_spec_if_stale(&mut self, imported_history: bool, check_key: (u64, u64)) {
         if !self.manager.lazy.load(std::sync::atomic::Ordering::SeqCst) || self.validating || self.spec_ready() {
             return;
         }
@@ -4746,14 +4751,13 @@ impl Actor {
             return; // the next attach sends Revalidate
         }
         self.validating = true;
-        let generation = self.manager.config_generation.load(std::sync::atomic::Ordering::SeqCst);
         let (link, pulls) = (self.manager.link.clone(), self.manager.pulls.clone());
         let me = self.relay.clone();
         let (session, epoch, digest) = (self.writer.session_id.clone(), self.writer.ownership_epoch, self.snapshot_digest.clone());
         tokio::spawn(async move {
             let _permit = pulls.acquire_owned().await;
             let reply = link.pull_spec(&session, epoch, &digest, imported_history).await.map_err(|e| format!("{e:#}"));
-            me.send(ActorMsg::SpecPulled(generation, Box::new(reply)));
+            me.send(ActorMsg::SpecPulled(check_key, Box::new(reply)));
         });
     }
 
@@ -5177,6 +5181,8 @@ impl Actor {
         let mut cache_warm_job: Option<CacheWarmJob> = None;
         let mut cache_warm_key: Option<CacheWarmKey> = None;
         let mut pending_spec: Option<Box<CreateSession>> = None;
+        let mut spec_check_key = self.spec_check_key();
+        let mut spec_backoff = None::<(tokio::time::Instant, Duration)>;
         let mut detached_replay_pending = false;
         // In particular, do not attach the old FIFO and follow its output
         // before validation: idle native output can open a turn on its own.
@@ -5426,8 +5432,14 @@ impl Actor {
                     }
                 }
             }
-            if dormant_retry.is_none() {
-                self.pull_spec_if_stale(imported_history);
+            let current_check_key = self.spec_check_key();
+            if spec_check_key != current_check_key {
+                spec_check_key = current_check_key;
+                spec_backoff = None;
+            }
+            let spec_retry_at = spec_backoff.map(|(at, _)| at).filter(|at| *at > tokio::time::Instant::now());
+            if dormant_retry.is_none() && spec_retry_at.is_none() {
+                self.pull_spec_if_stale(imported_history, spec_check_key);
             }
             // A merge window or a ready fan-in group, never an hourly wake count.
             let waiting_to_wake = !rewind_blocked && !adoption_blocked && running.is_none() && self.deferred.iter().any(|(_, wake)| *wake);
@@ -5734,13 +5746,15 @@ impl Actor {
                         self.snapshot_digest = digest;
                         self.validated = Some((generation, rev));
                     }
-                    Some(ActorMsg::SpecPulled(generation, reply)) => {
-                        if generation != self.manager.config_generation.load(std::sync::atomic::Ordering::SeqCst) {
+                    Some(ActorMsg::SpecPulled(check_key @ (generation, _), reply)) => {
+                        let current_check_key = self.spec_check_key();
+                        if generation != current_check_key.0 {
                             self.validating = false;
                             continue; // an older attach asked; the top of the loop asks again
                         }
                         match *reply {
                             Ok(reply) if reply.error.is_empty() => {
+                                spec_backoff = None;
                                 let Some(me) = self.manager.live(&self.writer.session_id) else {
                                     self.validating = false;
                                     continue;
@@ -5769,17 +5783,21 @@ impl Actor {
                             }
                             failed => {
                                 self.validating = false;
-                                let why = match failed {
-                                    Ok(reply) => reply.error,
-                                    Err(e) => e,
-                                };
-                                warn!(session = %self.writer.session_id, "checking session configuration: {why}");
-                                // Ask again shortly; turns wait meanwhile.
-                                let me = self.relay.clone();
-                                tokio::spawn(async move {
-                                    tokio::time::sleep(SPEC_PULL_RETRY).await;
-                                    me.send(ActorMsg::Revalidate);
-                                });
+                                // An obsolete failure must not delay checking
+                                // a configuration announced during the pull.
+                                if check_key != current_check_key {
+                                    continue;
+                                }
+                                if spec_backoff.is_none() {
+                                    let why = match failed {
+                                        Ok(reply) => reply.error,
+                                        Err(e) => e,
+                                    };
+                                    warn!(session = %self.writer.session_id, "checking session configuration: {why}");
+                                }
+                                let delay = spec_backoff
+                                    .map_or(SPEC_PULL_FIRST_RETRY, |(_, previous)| previous.saturating_mul(2).min(SPEC_PULL_RETRY));
+                                spec_backoff = Some((tokio::time::Instant::now() + delay, delay));
                             }
                         }
                     }
@@ -6206,6 +6224,9 @@ impl Actor {
                     }
                 },
                 _ = tokio::time::sleep_until(dormant_retry.unwrap_or_else(tokio::time::Instant::now)), if dormant_retry.is_some() => {}
+                // Use the current deadline, not a detached timer that could
+                // revalidate another generation or interrupt a later delay.
+                _ = tokio::time::sleep_until(spec_retry_at.unwrap_or_else(tokio::time::Instant::now)), if spec_retry_at.is_some() => {}
                 result = async { (&mut cache_warm_job.as_mut().expect("checked").0).await }, if cache_warm_job.is_some() => {
                     cache_warm_job = None;
                     gate.keep_warm_next_ms.store(0, Ordering::Relaxed);
