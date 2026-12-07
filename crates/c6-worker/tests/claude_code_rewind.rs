@@ -32,17 +32,27 @@ def log(kind, **fields):
 def emit(v):
     print(json.dumps(dict(session_id=sid, **v)), flush=True)
 def history_file(s):
-    return Path('.fake-history-' + s + '.json')
+    return Path(os.environ['CLAUDE_CONFIG_DIR']) / 'projects' / 'synthetic' / (s + '.jsonl')
 def load(s):
-    return json.loads(history_file(s).read_text())
+    return [json.loads(line) for line in history_file(s).read_text().splitlines()[1:]]
 def save():
-    history_file(sid).write_text(json.dumps(history))
+    path = history_file(sid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open('w') as f:
+        f.write(json.dumps(dict(type='fixture-header')) + '\n')
+        for entry in history:
+            f.write(json.dumps(entry) + '\n')
 resume, chosen, cutoff = arg('--resume'), arg('--session-id'), arg('--resume-session-at')
 sid = chosen or resume
 log('launch', args=args, sid=sid, resume=resume, cutoff=cutoff, pgid=os.getpgrp())
 if cutoff and Path('unsupported-cutoff').exists():
     print('unknown option --resume-session-at', file=sys.stderr); sys.exit(2)
-if resume and not history_file(resume).exists():
+if resume and not cutoff and Path('json-resume-error').exists():
+    next(sys.stdin)
+    emit(dict(type='result', subtype='error_during_execution', is_error=True, usage={},
+              errors=['No conversation found with session ID: ' + resume, 'fixture-secret-not-for-events']))
+    sys.exit(1)
+if resume and (not history_file(resume).exists() or Path('missing-resume.sock').exists()):
     if Path('missing-resume.sock').exists():
         with socket.socket(socket.AF_UNIX) as gate:
             gate.connect('missing-resume.sock')
@@ -68,9 +78,8 @@ for line in sys.stdin:
                     gate.sendall(b'initializing\n')
                     assert gate.recv(2) == b'ok'
             failed = Path('fail-reset').exists()
-            if not failed:
-                # Initialization confirms a real persisted branch. Quiet
-                # promotion closes this process and resumes it before input.
+            if not failed and not Path('persist-on-prompt').exists():
+                # Keep the eager-save fixture for replacement/retirement tests.
                 save()
             emit(dict(type='control_response', response=dict(
                 subtype='error' if failed else 'success', request_id=v['request_id'],
@@ -93,7 +102,7 @@ for line in sys.stdin:
         held_inputs.append(v)
         log('held-input', sid=sid, value=v)
         continue
-    log('prompt', sid=sid, value=v, history=history)
+    log('prompt', sid=sid, pgid=os.getpgrp(), value=v, history=history)
     emit(dict(type='system', subtype='init'))
     emit(dict(type='user', uuid=v['uuid'], isReplay=True,
               message=dict(role='user', content=text), parent_tool_use_id=None))
@@ -388,6 +397,80 @@ fn initializations(dir: &Path) -> usize {
     records(dir, "stdin").iter().filter(|v| v["value"]["request"]["subtype"] == "initialize").count()
 }
 
+fn native_history(config: &Path, id: &Value) -> PathBuf {
+    config.join("projects/synthetic").join(format!("{}.jsonl", id.as_str().unwrap()))
+}
+
+async fn first_send_after_rewind_with_deferred_persistence(
+    api: &Api,
+    journal: &c6_worker::journal::Journal,
+    config: &Path,
+    native_cutoff: bool,
+) {
+    let cwd = tempfile::tempdir().unwrap();
+    let (id, to) = seed(api, cwd.path()).await;
+    let original_id = records(cwd.path(), "prompt")[0]["sid"].clone();
+    let original = native_history(config, &original_id);
+    let original_bytes = std::fs::read(&original).unwrap();
+    std::fs::write(cwd.path().join("persist-on-prompt"), "").unwrap();
+    if !native_cutoff {
+        std::fs::write(cwd.path().join("unsupported-cutoff"), "").unwrap();
+    }
+
+    api.rewind(&id, to).await;
+    let events = api.rewound(&id, 1).await;
+    let marker = events.iter().find(|e| matches!(e.kind, EventKind::Rewound { .. })).unwrap().seq;
+    let launches = records(cwd.path(), "launch");
+    let initialized = launches.last().unwrap();
+    let fork_id = &initialized["sid"];
+    assert_ne!(fork_id, &original_id);
+    assert_eq!(initialized["resume"], if native_cutoff { original_id.clone() } else { Value::Null });
+    if native_cutoff {
+        assert_eq!(initialized["cutoff"], records(cwd.path(), "answer")[0]["final_uuid"]);
+    }
+    let fork = native_history(config, fork_id);
+    let (reset, applied) = journal.claude_rewind(&id).await.unwrap().unwrap();
+    assert_eq!(applied, marker);
+    assert_eq!(Some(reset.session_id.as_str()), fork_id.as_str());
+    assert!(!fork.exists(), "initialize alone must not create the fixture's native history");
+    assert_eq!(records(cwd.path(), "prompt").len(), 2, "Rewind must run no turn on its own");
+
+    api.say(&id, "FIRST_AFTER_UNSAVED_RESET").await;
+    let events = api.idle(&id, 3).await;
+    assert!(user_seq(&events, "FIRST_AFTER_UNSAVED_RESET") > marker);
+    let prompts = records(cwd.path(), "prompt");
+    let first = &prompts[2];
+    assert_eq!(&first["sid"], fork_id, "first input must reach the newly initialized branch");
+    assert_eq!(first["pgid"], initialized["pgid"], "do not replace the initializing CLI before its first send");
+    clean_context(first);
+    let input = first["value"]["message"]["content"].as_str().unwrap();
+    if native_cutoff {
+        let history = first["history"].to_string();
+        assert!(history.contains("KEEP_TOOL") && history.contains("kept-final-answer"));
+        assert_eq!(input, "FIRST_AFTER_UNSAVED_RESET", "a native fork must not duplicate kept history in a preamble");
+    } else {
+        assert_eq!(first["history"], json!([]));
+        assert!(input.contains("KEEP_TOOL") && input.contains("kept-final-answer") && input.contains("FIRST_AFTER_UNSAVED_RESET"));
+    }
+
+    let saved = std::fs::read_to_string(&fork).unwrap();
+    let first_reply = records(cwd.path(), "answer")[2]["final_uuid"].as_str().unwrap().to_owned();
+    assert!(saved.contains("KEEP_TOOL") && saved.contains("FIRST_AFTER_UNSAVED_RESET") && saved.contains(first_reply.as_str()));
+    assert!(!saved.contains("DROP_PRIVATE") && !saved.contains("PRIVATE_WITHDRAWN_ANSWER"));
+    api.say(&id, "SECOND_AFTER_UNSAVED_RESET").await;
+    api.idle(&id, 4).await;
+    let prompts = records(cwd.path(), "prompt");
+    assert_eq!(prompts.len(), 4, "each input is sent once");
+    assert_eq!(&prompts[3]["sid"], fork_id);
+    let resumed = records(cwd.path(), "launch").pop().unwrap();
+    assert_eq!(&resumed["resume"], fork_id, "the saved branch is now resumable by a new CLI");
+    assert_ne!(resumed["pgid"], initialized["pgid"]);
+    assert_eq!(prompts[3]["pgid"], resumed["pgid"]);
+    assert!(prompts[3]["history"].to_string().contains("FIRST_AFTER_UNSAVED_RESET"));
+    clean_context(&prompts[3]);
+    assert_eq!(std::fs::read(&original).unwrap(), original_bytes, "Rewind must not rewrite the source transcript");
+}
+
 fn rewinds(events: &[Event]) -> usize {
     events.iter().filter(|e| matches!(e.kind, EventKind::Rewound { .. })).count()
 }
@@ -595,6 +678,32 @@ async fn claude_rewind_resets_native_history_before_acknowledging_and_fails_clos
     // The raw audit log is retained; only effective/model context is pruned.
     assert!(events.iter().any(|e| matches!(&e.kind, EventKind::User { text, .. } if text == "DROP_PRIVATE")));
 
+    // A readiness acknowledgement need not publish a resumable file yet.
+    // Exercise the first and following sends both for a native cutoff and
+    // for the fresh kept-history fallback when the CLI rejects that flag.
+    first_send_after_rewind_with_deferred_persistence(&api, &journal, config.path(), true).await;
+    first_send_after_rewind_with_deferred_persistence(&api, &journal, config.path(), false).await;
+
+    // A persisted branch can still be rejected by the CLI. The structured
+    // error must explain the resume failure without relaying IDs or raw output.
+    let refused = tempfile::tempdir().unwrap();
+    let (refused_id, refused_to) = seed(&api, refused.path()).await;
+    api.rewind(&refused_id, refused_to).await;
+    api.rewound(&refused_id, 1).await;
+    let (refused_reset, _) = journal.claude_rewind(&refused_id).await.unwrap().unwrap();
+    std::fs::write(refused.path().join("json-resume-error"), "").unwrap();
+    api.say(&refused_id, "AFTER_RESUME_REJECTION").await;
+    let events = api.idle_allowing_errors(&refused_id, 3, 1).await;
+    let error = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::Error { message, .. } => Some(message),
+            _ => None,
+        })
+        .unwrap();
+    assert!(error.contains("No conversation found with session ID"), "expected the known resume error: {error}");
+    assert!(!error.contains(refused_reset.session_id.as_str()) && !error.contains("fixture-secret-not-for-events"));
+
     // B: an older CLI exits on the hidden flag, then initializes a fresh
     // conversation and receives exactly the kept history as a handoff.
     let b = tempfile::tempdir().unwrap();
@@ -691,9 +800,9 @@ async fn claude_rewind_resets_native_history_before_acknowledging_and_fails_clos
         );
     }
 
-    // A confirmed fresh initialization need not have saved a native
-    // transcript before its first prompt. Quiet promotion then encounters a
-    // real held resume failure: the exited CLI leaves its keeper alive.
+    // A native transcript can still be unavailable to the provider when
+    // quiet promotion tries to resume it. Inject a refusal while the file
+    // exists: the exited held CLI leaves its keeper alive.
     // Inline fallback must close that entire group, not merely drop Process,
     // and must preserve late, unrecorded inputs without duplicating receipts.
     let missing = tempfile::tempdir().unwrap();
@@ -703,7 +812,6 @@ async fn claude_rewind_resets_native_history_before_acknowledging_and_fails_clos
     api.rewound(&missing_id, 1).await;
     let (fresh, applied) = journal.claude_rewind(&missing_id).await.unwrap().unwrap();
     assert!(fresh.fresh && applied != 0);
-    std::fs::remove_file(missing.path().join(format!(".fake-history-{}.json", fresh.session_id))).unwrap();
     let gate = UnixListener::bind(missing.path().join("missing-resume.sock")).unwrap();
     api.say(&missing_id, "MISSING_HISTORY_REPLACEMENT").await;
     let (mut pending, _) = within("held resume to discover its missing native transcript", gate.accept()).await.unwrap();
