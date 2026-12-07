@@ -254,3 +254,105 @@ async fn memory_lookup_reads_live_notes_with_session_scope_and_bounded_pages() {
     run.await.unwrap().unwrap();
     head.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn first_worktree_request_and_live_lookup_use_actual_placement() {
+    let mock = MockLlm::start().await;
+    let (head_dir, state, repo) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let checkout = repo.path().join("scope-test-repo");
+    std::fs::create_dir_all(checkout.join("sub")).unwrap();
+    std::fs::write(checkout.join("sub/file"), "worktree fixture").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "sub/file"],
+        &["-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgSign=false", "commit", "-qm", "init"],
+        &["remote", "add", "origin", "https://example.test/acme/actual.git"],
+    ] {
+        let git = tokio::process::Command::new("git").current_dir(&checkout).args(args).output().await.unwrap();
+        assert!(git.status.success(), "{}", String::from_utf8_lossy(&git.stderr));
+    }
+
+    let head = c6_head::start(HeadConfig {
+        data_dir: head_dir.path().to_owned(),
+        bind: vec!["127.0.0.1".parse().unwrap()],
+        ui_port: 0,
+        worker_port: 0,
+        auth: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let api = format!("http://127.0.0.1:{}/api/v1", head.ui_addrs[0].port());
+    let http = reqwest::Client::new();
+    let post = |path: &str, body| {
+        let (http, url) = (http.clone(), format!("{api}/{path}"));
+        async move {
+            let r = http.post(url).json(&body).send().await.unwrap();
+            assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+            r.json::<serde_json::Value>().await.unwrap()
+        }
+    };
+    let enrollment = c6_head::api::new_enrollment(&head.state, None).await.unwrap();
+    enroll::enroll(&enrollment.token).await.unwrap().save(state.path()).unwrap();
+    let worker = crate::open_worker(state.path()).await;
+    let (tx, mut rx) = watch::channel(ConnState::Connecting);
+    let stop = CancellationToken::new();
+    let worker_task = tokio::spawn(conn::run(worker.clone(), tx, stop.clone()));
+    c6_testkit::within("the placement-test worker to attach", rx.wait_for(|s| matches!(s, ConnState::Attached { .. }))).await.unwrap();
+    let connection = post("connections", json!({"name":"m", "base_url":mock.base_url()})).await;
+
+    let actual_folder = state.path().canonicalize().unwrap().join("worktrees/scope-test-repo");
+    let source_folder = checkout.canonicalize().unwrap();
+    let repo_note = "placement-witness: from the real repo";
+    let worktree_note = "placement-witness: from the actual worktree folder";
+    let wrong_repo = "placement-witness: from a lookalike repo";
+    let wrong_folder = "placement-witness: from the source checkout only";
+    let mut ids = Vec::new();
+    for (text, scope) in [
+        (repo_note, "repo:example.test/acme/actual".to_owned()),
+        (worktree_note, format!("folder:{}", actual_folder.display())),
+        (wrong_repo, "repo:example.test/acme/act".to_owned()),
+        (wrong_folder, format!("folder:{}", source_folder.display())),
+    ] {
+        let row = post("memories", json!({"text":text, "scope":scope})).await;
+        ids.push(row["id"].as_str().unwrap().to_owned());
+    }
+
+    mock.push(Reply::ToolCalls(vec![
+        ("memory_search".into(), json!({"query":"placement-witness"}).to_string()),
+        ("memory_open".into(), json!({"id":ids[1]}).to_string()),
+    ]));
+    mock.push(Reply::Text("The placement notes match.".into()));
+    post(
+        "sessions",
+        json!({"worker_id":worker.identity.meta.worker_id.0, "cwd":source_folder.join("sub"), "connection_id":connection["id"],
+            "model":"m", "prompt":"Check my placement notes.", "worktree":true}),
+    )
+    .await;
+
+    // Inspect the first actual provider request, not the persisted session
+    // prompt or a later turn. No caller labels were supplied.
+    let first = eventually("the first worktree provider request", async || mock.requests().into_iter().next()).await;
+    let system = first["messages"][0]["content"].as_str().unwrap();
+    assert!(system.contains(&format!("(folder:{}) {worktree_note}", actual_folder.display())), "{system}");
+    assert!(system.contains(repo_note), "{system}");
+    assert!(!system.contains(wrong_repo) && !system.contains(wrong_folder), "{system}");
+    let followup = eventually("the live lookup tool results", async || mock.requests().into_iter().nth(1)).await;
+    let results: Vec<_> = followup["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(results.len(), 2, "{followup}");
+    let parsed: Vec<serde_json::Value> = results
+        .iter()
+        .map(|r| serde_json::from_str(r["content"].as_str().unwrap()).unwrap_or_else(|e| panic!("invalid live memory result: {e}: {r}")))
+        .collect();
+    let search = parsed.iter().find_map(|r| r["notes"].as_array()).expect("the live search result");
+    let mut found: Vec<_> = search.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    found.sort_unstable();
+    let mut expected = [ids[0].as_str(), ids[1].as_str()];
+    expected.sort_unstable();
+    assert_eq!(found.as_slice(), expected.as_slice(), "{parsed:?}");
+    assert!(parsed.iter().any(|r| r["id"] == ids[1].as_str() && r["text"] == worktree_note), "{parsed:?}");
+
+    stop.cancel();
+    c6_testkit::within("the placement-test worker to stop", worker_task).await.unwrap().unwrap();
+    head.shutdown().await.unwrap();
+}
