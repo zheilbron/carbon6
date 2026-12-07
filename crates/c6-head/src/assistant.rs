@@ -2120,6 +2120,121 @@ mod tests {
     use super::*;
     use prost::Message;
 
+    const CATALOG_REALM: &str = "sample-lab";
+    const CATALOG_COLLECTION: &str = "sample-notes";
+
+    async fn create_catalog_test_realm(st: &HeadState) {
+        crate::realms::create(st, &api::RealmIn { id: CATALOG_REALM.into(), ..Default::default() }, "test").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalog_collections_create_uses_the_explicit_realm_and_preserves_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: dir.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            auth: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = &head.state;
+        create_catalog_test_realm(st).await;
+        let url = format!("http://{}/api/v1/catalog/call", head.ui_addrs[0]);
+        let body = json!({"name": CATALOG_COLLECTION, "schema": {"type": "object", "properties": {}}});
+        let response = st.http.post(&url).json(&json!({"op": "collections.create", "input": {
+            "realm": CATALOG_REALM, "body": body
+        }})).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{}", response.text().await.unwrap());
+        assert!(crate::collections::get(st, crate::realms::HOME, CATALOG_COLLECTION).await.is_err(), "the realm was silently ignored");
+        assert!(crate::collections::get(st, CATALOG_REALM, CATALOG_COLLECTION).await.is_ok());
+
+        let response = st.http.post(&url).json(&json!({"op": "collections.create", "input": {"body": body}})).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{}", response.text().await.unwrap());
+        assert!(crate::collections::get(st, crate::realms::HOME, CATALOG_COLLECTION).await.is_ok());
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalog_records_use_the_explicit_realm_without_bypassing_append_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: dir.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            auth: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = &head.state;
+        create_catalog_test_realm(st).await;
+        let c = api::CollectionIn {
+            name: CATALOG_COLLECTION.into(),
+            schema: Some(json!({"type": "object", "properties": {"realm": {"type": "string"}}})),
+            ..Default::default()
+        };
+        for realm in [crate::realms::HOME, CATALOG_REALM] {
+            crate::collections::create(st, realm, &c, "test", false).await.unwrap();
+        }
+        let input = json!({"name": CATALOG_COLLECTION, "realm": CATALOG_REALM, "body": {"fields": {"realm": "a payload value"}}});
+        let op = catalog::find("records.create").unwrap();
+        // The same catalog executor also runs with a scoped caller. With
+        // no grant, it must reject rather than write to either realm.
+        let denied = execute(st, op, input.clone(), "test", Some(crate::realms::HOME)).await;
+        let home = crate::collections::query(st, crate::realms::HOME, CATALOG_COLLECTION, &Default::default()).await.unwrap();
+        let lab = crate::collections::query(st, CATALOG_REALM, CATALOG_COLLECTION, &Default::default()).await.unwrap();
+        assert!(home.records.is_empty() && lab.records.is_empty(), "untargeted or unauthorized record write: {denied:?}");
+        assert!(denied.is_err(), "{denied:?}");
+
+        let record = execute(st, op, input, "test", None).await.unwrap();
+        let args = json!({"name": CATALOG_COLLECTION, "realm": CATALOG_REALM, "body": {}});
+        let page = execute(st, catalog::find("records.query").unwrap(), args, "test", None).await.unwrap();
+        assert_eq!(record["realm"], CATALOG_REALM);
+        assert_eq!(page["records"][0]["id"], record["id"]);
+        assert_eq!(page["records"][0]["fields"]["realm"], "a payload value");
+        let home = crate::collections::query(st, crate::realms::HOME, CATALOG_COLLECTION, &Default::default()).await.unwrap();
+        assert!(home.records.is_empty());
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn catalog_rejects_an_explicit_realm_for_memory_create_without_writing_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = crate::start(crate::HeadConfig {
+            data_dir: dir.path().to_owned(),
+            bind: vec!["127.0.0.1".parse().unwrap()],
+            ui_port: 0,
+            worker_port: 0,
+            auth: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let st = &head.state;
+        create_catalog_test_realm(st).await;
+        let url = format!("http://{}/api/v1/catalog/call", head.ui_addrs[0]);
+        let text = "A note that must not silently land in the default realm";
+        let response = st.http.post(&url).json(&json!({"op": "memories.create", "input": {
+            "realm": CATALOG_REALM, "body": {"text": text}
+        }})).send().await.unwrap();
+        let notes = crate::memory::list(st, &crate::realms::Caller::root()).await.unwrap();
+        assert!(!notes.iter().any(|note| note.text == text), "a rejected call must not write in any realm: {notes:?}");
+        let status = response.status();
+        let message = response.text().await.unwrap();
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{message}");
+        assert!(message.contains("memories.create") && message.contains("realm"), "{message}");
+
+        let response = st.http.post(&url).json(&json!({"op": "memories.create", "input": {"body": {"text": text}}})).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "{}", response.text().await.unwrap());
+        let notes = crate::memory::list(st, &crate::realms::Caller::in_realm(crate::realms::HOME)).await.unwrap();
+        assert!(notes.iter().any(|note| note.text == text));
+        head.shutdown().await.unwrap();
+    }
+
     #[tokio::test]
     async fn list_removal_preview_uses_the_replacement_realm() {
         let data = tempfile::tempdir().unwrap();
