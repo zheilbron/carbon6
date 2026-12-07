@@ -12,9 +12,12 @@ top-level session, or off to override a topology's default. Subagent turns
 are reports to their parent, not independent objectives. The check reads
 recent user directions alongside the opening message or topology brief and
 any work item's **done when**. A later user direction takes precedence over
-conflicting background scope. API and unknown-origin input does not get
-the same weight as known human input. An active [goal](goals.md) still uses
-its own checks and limits.
+conflicting background scope, but a short confirmation or status update
+does not replace a standing direction it doesn't conflict with. The check
+shows a bounded window of recent directions and notes any older directions
+it omitted. API and unknown-origin input does not get the same weight as
+known human input. An active [goal](goals.md) still uses its own checks and
+limits.
 
 [Periodic status updates](status-updates.md) report progress without resolving
 registered waits or replacing these checks.
@@ -30,6 +33,9 @@ a new blocker for a person, including unclear scope or ownership, the head
 asks the session to open a decision card with a deadline and safe default.
 The prompts are editable. The head rechecks a work or decision wait when it
 settles, including on its regular sweep if nothing started another turn.
+When the check asks the session to continue, the reminder shows the check's
+summary of the current goal or falls back to the opening scope and latest
+user direction.
 
 The head notifies you when the objective is done or it stops: two checks
 with the same work left, a failed check, or the realm's continuation limit.

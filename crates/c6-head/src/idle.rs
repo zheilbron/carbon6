@@ -280,18 +280,30 @@ fn direct_input(event: &SessionEvent) -> Option<&UserMessage> {
 /// Separate the baseline from directions the person gave later. Provenance
 /// decides which evidence can revise the objective, not where a User event
 /// happened to fall relative to TurnStarted.
-fn scope(events: &[SessionEvent], opening: &str, done: &str) -> (String, String) {
-    let is_user = |u: &&UserMessage| u.human_origin && u.api_origin.is_none();
-    let mut recent = events.iter().rev().filter_map(direct_input).filter(is_user);
-    let latest = recent.next().map(|u| clip(&u.text, 1200));
+fn scope(events: &[SessionEvent], first: Option<&UserMessage>, lead_brief: &str, done: &str) -> (String, String) {
+    let opening = clip(first.map_or(lead_brief, |u| &u.text), 1000);
+    let is_user = |u: &UserMessage| u.human_origin && u.api_origin.is_none();
+    let later = || events.iter().rev().filter_map(direct_input).filter(|&u| !first.is_some_and(|first| std::ptr::eq(u, first)));
+    let mut directions = later().filter(|u| is_user(u)).peekable();
+    let latest = directions.peek().map(|u| clip(&u.text, 1200));
     let mut context = String::new();
-    if let Some(latest) = &latest {
-        context.push_str(&format!("Latest user direction: {latest}\n"));
-        for earlier in recent.take(2) {
-            context.push_str(&format!("Earlier user direction: {}\n", clip(&earlier.text, 800)));
+    let (mut budget, mut shown, mut omitted) = (6000, 0, 0);
+    for direction in directions {
+        let (prefix, limit) = if shown == 0 { ("Latest user direction: ", 1200) } else { ("Earlier user direction: ", 800) };
+        if shown == 20 || budget <= prefix.len() + 2 {
+            omitted += 1;
+            continue;
         }
+        // Reserve room for a possible ellipsis and the newline too.
+        let text = clip(&direction.text, limit.min(budget - prefix.len() - 2));
+        budget -= prefix.len() + text.chars().count() + 1;
+        context.push_str(&format!("{prefix}{text}\n"));
+        shown += 1;
     }
-    for other in events.iter().rev().filter_map(direct_input).filter(|u| !is_user(u) && u.text.trim() != opening).take(2) {
+    if omitted != 0 {
+        context.push_str(&format!("({omitted} earlier user messages not shown)\n"));
+    }
+    for other in later().filter(|u| !is_user(u)).take(2) {
         let source = if other.api_origin.is_some() { "API" } else { "unknown sender" };
         context.push_str(&format!("Other recent input ({source}): {}\n", clip(&other.text, 600)));
     }
@@ -301,11 +313,15 @@ fn scope(events: &[SessionEvent], opening: &str, done: &str) -> (String, String)
     if !done.is_empty() {
         context.push_str(&format!("Work item's done when (background): {done}\n"));
     }
-    // Do not copy a potentially stale work item into the agent's reminder
-    // when the session has more recent user direction. The model's `left`
-    // and `why` describe the next step in the context of that direction.
-    let objective = latest.unwrap_or_else(|| if done.is_empty() { opening.to_owned() } else { done.to_owned() });
-    (objective, context)
+    // A short go-ahead is not itself an objective. Keep both the opening
+    // scope and the latest direction as a fallback for a check with no summary.
+    let one_line = |s: &str, n| clip(&s.split_whitespace().collect::<Vec<_>>().join(" "), n);
+    let fallback = match latest {
+        Some(latest) => format!("{} — latest user direction: {}", one_line(&opening, 300), one_line(&latest, 150)),
+        None if first.is_some_and(is_user) || done.is_empty() => one_line(&opening, 500),
+        None => one_line(done, 500),
+    };
+    (fallback, context)
 }
 
 fn is_send(tool: &str) -> bool {
@@ -480,12 +496,12 @@ async fn observe(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
             let start = events[..end_index].iter().rposition(|e| matches!(e.kind, Some(Kind::TurnStarted(_)))).unwrap_or(0);
             let mut digest = crate::watchers::digest(&events[start..]);
             let (done, attachments) = attached_context(&arc, &s).await?;
-            let opening = match (events.iter().find_map(direct_input), topology) {
-                (Some(first), _) => clip(&first.text, 1000),
-                (None, Some(t)) => clip(&crate::topologies::render_lead(&arc, &s.realm, &t).await, 1000),
+            let first = events.iter().find_map(direct_input);
+            let lead_brief = match topology {
+                Some(t) if first.is_none() => crate::topologies::render_lead(&arc, &s.realm, &t).await,
                 _ => String::new(),
             };
-            let (objective, context) = scope(events, &opening, &done);
+            let (fallback, context) = scope(events, first, &lead_brief, &done);
             let messages = message_evidence(events);
             // Use the existing prompt placeholders: edited realm prompts
             // already showing the turn also get the evidence before it.
@@ -496,7 +512,7 @@ async fn observe(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
             let prompt = api::prompts::fill(&template, &[("objective", &context), ("turn", &digest), ("previous", &r.left_to_do)]);
             let (connection, model) = crate::goals::model_for(&arc, &s).await?;
             let (v, _) = crate::watchers::ask_json(&arc, &s.realm, "idle check", &s.id, &connection, &model, prompt).await?;
-            Ok::<_, anyhow::Error>((objective, v))
+            Ok::<_, anyhow::Error>((fallback, v))
         })
         .await;
         let result = match check {
@@ -584,8 +600,8 @@ async fn finish(
     let id = &s.id;
     let now = now_ms();
     let saved = serde_json::to_string(&result.as_ref().map_err(ToString::to_string))?;
-    let (objective, v, failed) = match result {
-        Ok((objective, v)) => (objective, v, None),
+    let (fallback, v, failed) = match result {
+        Ok((fallback, v)) => (fallback, v, None),
         Err(error) => (String::new(), Value::Null, Some(error.to_string())),
     };
     let brief = |field: &str| v[field].as_str().unwrap_or_default().trim().chars().take(500).collect::<String>();
@@ -603,6 +619,15 @@ async fn finish(
     };
     let message = if let Some(prompt) = dispatch {
         let template = crate::prompts::get(st, prompt, &s.realm).await;
+        // Resolve the optional summary here so new and deferred verdicts
+        // use the same bound and the same deterministic fallback.
+        let objective = v["objective"]
+            .as_str()
+            .and_then(|s| s.trim().lines().next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(500).collect::<String>())
+            .unwrap_or(fallback);
         Some(api::prompts::fill(&template, &[("objective", &objective), ("why", &why), ("left", &left)]))
     } else {
         None
