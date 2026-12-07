@@ -1455,7 +1455,9 @@ async fn assert_isolated_card_start(env: &Env, card: &Decision, worker: &TestWor
     assert_eq!(child.worker_id, worker.id, "the task must use the current worker");
     assert_eq!(place[0]["repo_root"].as_str().map(Path::new), Some(repo), "the task must use the current repository");
     assert!(place[0]["worktree_branch"].as_str().is_some_and(|s| !s.is_empty()));
-    let cwd = Path::new(&child.cwd);
+    // Session.cwd retains the requested folder. Placement records the
+    // actual worktree the worker created and used for the turn.
+    let cwd = Path::new(place[0]["cwd"].as_str().unwrap());
     assert_ne!(cwd, repo);
     assert_ne!(cwd, proposing_cwd);
     assert_eq!(git(cwd, &["rev-parse", "HEAD"]), head);
@@ -1532,10 +1534,12 @@ async fn task_card_from_unmoved_worktree_creates_a_separate_worktree() {
     assert!(status.is_success(), "create worktree proposer: {status}: {text}");
     let proposer: Session = serde_json::from_str(&text).unwrap();
     env.ended(&proposer.id, 1).await;
-    let proposer = env.detail(&proposer.id).await.session;
+    let place = env.placements(&proposer.id).await;
+    let proposing_cwd = Path::new(place[0]["cwd"].as_str().unwrap());
+    assert_ne!(proposing_cwd, repo);
     let card = propose_placement_card(&env, &proposer.id, None).await;
     assert_eq!(card.context["worktree"], true);
-    assert_isolated_card_start(&env, &card, &env.source, &repo, Path::new(&proposer.cwd)).await;
+    assert_isolated_card_start(&env, &card, &env.source, &repo, proposing_cwd).await;
 }
 
 #[tokio::test]
