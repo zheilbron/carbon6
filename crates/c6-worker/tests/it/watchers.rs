@@ -369,6 +369,124 @@ async fn a_correction_becomes_lessons_and_a_standard_that_review_checks() {
 }
 
 #[tokio::test]
+async fn weekly_retrospective_keeps_notes_findings_reports_and_retirement_in_their_realm() {
+    let env = Env::new().await;
+    const A: &str = "test-notes-a";
+    const B: &str = "test-notes-b";
+    const A_NOTE: &str = "NOTE-ALPHA-ONLY";
+    const B_NOTE: &str = "NOTE-BETA-ONLY";
+    const ROOT_NOTE: &str = "NOTE-ROOT-ONLY";
+    const A_FINDING: &str = "FINDING-ALPHA-ONLY";
+    env.send(M::POST, "realms", json!({"id": A})).await;
+    env.send(M::POST, "realms", json!({"id": B})).await;
+    let mut notes = Vec::new();
+    for (realm, text) in [(A, A_NOTE), (B, B_NOTE), ("root", ROOT_NOTE)] {
+        notes.push(
+            c6_head::memory::put_as(&env.head.state, c6_api::Memory { text: text.into(), ..Default::default() }, realm, "you")
+                .await
+                .unwrap(),
+        );
+    }
+    sqlx::query(
+        "INSERT INTO watcher_findings (watcher, realm, watched, session_id, seq, severity, kind, text, done, ref, at) \
+         VALUES ('retro', ?, '', '', 0, 'info', 'lesson', ?, 'applied', '', ?)",
+    )
+    .bind(A)
+    .bind(A_FINDING)
+    .bind(c6_core::now_ms())
+    .execute(env.head.state.store.pool())
+    .await
+    .unwrap();
+
+    for (i, text) in [A_NOTE, B_NOTE, ROOT_NOTE].into_iter().enumerate() {
+        let mut findings = vec![json!({"kind": "doc", "title": format!("Report {i}"), "doc": format!("## {text}")})];
+        if i == 0 {
+            findings.push(json!({"kind": "change", "what": "memory", "id": notes[0].id, "change": "Alpha has become stale"}));
+            // The model cannot choose another realm by supplying an id there.
+            findings.push(json!({"kind": "change", "what": "memory", "id": notes[1].id, "realm": B, "change": "Retire a foreign note"}));
+        }
+        env.mock.push_about_all(&[WEEKLY, text], answer(json!(findings)));
+    }
+    env.send(M::POST, "watchers/retro-weekly/run", json!({})).await;
+
+    let requests: Vec<String> =
+        env.mock.requests().into_iter().map(|r| r["messages"].to_string()).filter(|s| s.contains(WEEKLY)).collect();
+    assert_eq!(requests.len(), 3, "one weekly wake per realm with notes: {requests:?}");
+    for (i, marker) in [A_NOTE, B_NOTE, ROOT_NOTE].iter().enumerate() {
+        let input = requests.iter().find(|s| s.contains(*marker)).unwrap();
+        for (j, other) in [A_NOTE, B_NOTE, ROOT_NOTE].iter().enumerate() {
+            assert_eq!(input.contains(*other), i == j, "weekly note scope: {input}");
+        }
+        assert_eq!(input.contains(A_FINDING), i == 0, "weekly finding scope: {input}");
+    }
+
+    let token = |realm: &'static str| env.head.state.store.create_api_token("watcher-test", Some(realm));
+    let owner = token(A).await.unwrap().token.unwrap();
+    let other = token(B).await.unwrap().token.unwrap();
+    let findings = env.findings("retro-weekly").await;
+    for (i, (realm, marker)) in [(A, A_NOTE), (B, B_NOTE)].into_iter().enumerate() {
+        let report = findings.iter().find(|f| f.kind == "doc" && f.text == format!("Report {i}")).unwrap();
+        let id = report.reference.strip_prefix("doc:").unwrap();
+        let doc: Value = env.get(&format!("docs/{id}/read?realm={realm}&view=markdown")).await;
+        assert!(doc["markdown"].as_str().unwrap().contains(marker), "{doc}");
+        let unauthorized = if realm == A { &other } else { &owner };
+        let denied = env.http.get(format!("{}/docs/{id}?realm={realm}", env.api)).bearer_auth(unauthorized).send().await.unwrap();
+        assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+    assert!(findings.iter().any(|f| f.kind == "doc" && f.text.contains(ROOT_NOTE) && !f.reference.starts_with("doc:")));
+    let home_docs: Vec<Value> = env.get("docs?realm=home").await;
+    assert!(home_docs.is_empty(), "no private report falls back to home");
+
+    let decisions: Vec<c6_api::Decision> = env.get("decisions").await;
+    let retire: Vec<_> = decisions.iter().filter(|d| d.options.iter().any(|o| o.label == "Retire memory note")).collect();
+    assert_eq!(retire.len(), 1, "a foreign note id must not produce a retirement approval");
+    let retire = retire[0];
+    assert_eq!(retire.realm, A);
+    assert_eq!(retire.context["retire"], notes[0].id.as_str());
+    let path = format!("{}/decisions/{}", env.api, retire.id);
+    assert_eq!(env.http.get(&path).bearer_auth(&other).send().await.unwrap().status(), reqwest::StatusCode::NOT_FOUND);
+    let approval = json!({"option": "Retire memory note"});
+    let denied = env.http.post(format!("{path}/answer")).bearer_auth(&owner).json(&approval).send().await.unwrap();
+    assert_eq!(denied.status(), reqwest::StatusCode::FORBIDDEN);
+    let current: Vec<c6_api::Memory> = env.get("memories").await;
+    assert!(current.iter().any(|n| n.id == notes[0].id), "no retirement before user approval");
+    let approved = env.http.post(format!("{path}/answer")).header("x-c6-realm", A).json(&approval).send().await.unwrap();
+    assert!(approved.status().is_success(), "{}", approved.text().await.unwrap());
+    let current: Vec<c6_api::Memory> = env.get("memories").await;
+    assert!(!current.iter().any(|n| n.id == notes[0].id), "the approved note was retired");
+    assert!(notes[1..].iter().all(|note| current.iter().any(|n| n.id == note.id)), "other realms' notes remain");
+    env.stop.cancel();
+}
+
+#[tokio::test]
+async fn custom_session_watcher_still_reads_only_its_realms_matching_notes() {
+    let env = Env::new().await;
+    env.send(M::POST, "realms", json!({"id": "test-notes-other"})).await;
+    for (realm, scope, text) in [
+        ("home", "", "HOME-UNSCOPED-NOTE"),
+        ("home", "repo:does-not-match", "HOME-OUT-OF-SCOPE-NOTE"),
+        ("test-notes-other", "", "OTHER-REALM-NOTE"),
+    ] {
+        c6_head::memory::put_as(&env.head.state, c6_api::Memory { scope: scope.into(), text: text.into(), ..Default::default() }, realm, "you")
+            .await
+            .unwrap();
+    }
+    let watchers: Vec<Watcher> = env.get("watchers").await;
+    let custom = watchers.into_iter().find(|w| w.def.name == "retro").unwrap().def;
+    env.send(M::PUT, "watchers/test-local", serde_json::to_value(custom).unwrap()).await;
+    env.mock.push_about_all(&[SESSION, "plain session"], Reply::Text("OK".into()));
+    let s = env.start("plain session").await;
+    env.turns(&s.id, 1).await;
+    env.mock.push_about(RETRO, answer(json!([])));
+    env.send(M::POST, "watchers/test-local/run", json!({"session": s.id})).await;
+    let input = env.mock.requests().into_iter().map(|r| r["messages"].to_string()).find(|s| s.contains(RETRO)).unwrap();
+    assert!(input.contains("HOME-UNSCOPED-NOTE"), "{input}");
+    assert!(!input.contains("HOME-OUT-OF-SCOPE-NOTE"), "{input}");
+    assert!(!input.contains("OTHER-REALM-NOTE"), "{input}");
+    env.stop.cancel();
+}
+
+#[tokio::test]
 async fn the_guard_holds_a_risky_call_for_you() {
     let env = Env::new().await;
     env.set("guard", |d| {
