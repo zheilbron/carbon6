@@ -646,6 +646,48 @@ pub async fn get(st: &HeadState, id: i64) -> anyhow::Result<Option<api::Decision
         .map(decision_of))
 }
 
+pub(crate) struct IdleAnswer {
+    pub id: i64,
+    pub title: String,
+    pub origin: String,
+    pub option: String,
+    pub note: String,
+}
+
+/// Scope evidence for Keep going. Trust the session-assigned routing ref, not
+/// caller-supplied context. Use the ref index per tree member and primary keys
+/// for attachments; UNION deduplicates before the shared newest-first limit.
+pub(crate) async fn recent_idle_answers(st: &HeadState, realm: &str, session: &str, attached: &[i64]) -> anyhow::Result<Vec<IdleAnswer>> {
+    let rows = sqlx::query_as::<_, (i64, String, String, String, String)>(
+        "WITH RECURSIVE tree(id) AS (
+            SELECT ?1 UNION SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id
+            WHERE s.parent_call_id IS NOT NULL AND s.realm = ?2
+         ), candidates(id) AS (
+            SELECT d.id FROM tree t CROSS JOIN decisions d INDEXED BY decisions_ref
+              WHERE d.ref >= ('session:' || t.id || ':') AND d.ref < ('session:' || t.id || ';')
+            UNION SELECT value FROM json_each(?3)
+         )
+         SELECT d.id, d.title,
+             CASE WHEN d.state = 'expired' THEN 'deadline default (not a user ruling)'
+                  WHEN json_type(d.answer, '$._browser_note') = 'text' THEN 'user (verified browser answer)'
+                  ELSE 'API/internal or unverified' END,
+             CASE WHEN json_type(d.answer, '$.option') = 'text' THEN d.answer ->> '$.option' ELSE '' END, d.note
+         FROM candidates c JOIN decisions d ON d.id = c.id
+         WHERE d.realm = ?2 AND d.answered_at IS NOT NULL
+           AND (d.state = 'answered' OR (d.state = 'expired' AND d.answered_via = 'its deadline'))
+           AND d.kind IN ('choose', 'question', 'confirm', 'follow_up')
+           AND (d.ref = '' OR d.ref LIKE 'session:%')
+           AND (length(trim(d.note)) > 0 OR json_type(d.answer, '$.option') = 'text')
+         ORDER BY d.answered_at DESC, d.id DESC LIMIT 4",
+    )
+    .bind(session)
+    .bind(realm)
+    .bind(serde_json::to_string(attached)?)
+    .fetch_all(st.store.pool())
+    .await?;
+    Ok(rows.into_iter().map(|(id, title, origin, option, note)| IdleAnswer { id, title, origin, option, note }).collect())
+}
+
 /// Decisions in a state ("open" includes snoozed ones whose time has
 /// come), that the caller may see.
 pub async fn list(st: &HeadState, state: &str, caller: &Caller) -> anyhow::Result<Vec<api::Decision>> {

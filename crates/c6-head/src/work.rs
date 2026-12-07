@@ -163,6 +163,10 @@ pub async fn title_and_goal(st: &HeadState, id: &str) -> Option<(String, String)
     load(st, id).await.ok().flatten().map(|r| (r.fields.title, r.fields.done_when))
 }
 
+pub(crate) async fn fields_in(st: &HeadState, realm: &str, id: &str) -> anyhow::Result<Option<WorkFields>> {
+    Ok(load(st, id).await?.filter(|r| r.realm == realm).map(|r| r.fields))
+}
+
 pub async fn project_of(st: &HeadState, id: &str) -> Option<String> {
     load(st, id).await.ok().flatten().map(|r| r.fields.project).filter(|p| !p.is_empty())
 }

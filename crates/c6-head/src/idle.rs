@@ -230,34 +230,58 @@ fn clip(text: &str, chars: usize) -> String {
     }
 }
 
-async fn attached_context(st: &HeadState, s: &SessionRow) -> anyhow::Result<(String, String)> {
-    let Some((work, _)) = crate::work::of_session(st, &s.id).await?.filter(|(work, _)| !work.is_empty()) else {
-        return Ok((String::new(), String::new()));
+async fn related_context(st: &HeadState, s: &SessionRow) -> anyhow::Result<(String, String)> {
+    let work = match crate::work::of_session(st, &s.id).await?.filter(|(work, _)| !work.is_empty()) {
+        Some((work, _)) => crate::work::fields_in(st, &s.realm, &work).await?.unwrap_or_default(),
+        None => api::work::WorkFields::default(),
     };
-    let (_, done) = crate::work::title_and_goal(st, &work).await.unwrap_or_default();
-    let refs = crate::work::refs(st, &work).await;
+    let attachments = |prefix: &'static str| work.attached.iter().rev().filter_map(move |a| Some((a.reference.strip_prefix(prefix)?, a)));
     let mut evidence = String::new();
-    for id in refs.iter().rev().filter_map(|r| r.strip_prefix("doc:")).take(4) {
+    let recorded = |out: &mut String, a: &api::work::Attached| {
+        // The agent attach route writes these fields even on refs originally
+        // added by the user; `by` describes who first attached the ref.
+        if !a.status.is_empty() {
+            out.push_str(&format!("  Status recorded by an agent: {}\n", clip(&a.status, 40)));
+        }
+        if !a.detail.is_empty() {
+            out.push_str(&format!("  Detail recorded by an agent: {}\n", clip(&a.detail, 350)));
+        }
+    };
+    for (id, a) in attachments("doc:").take(4) {
         if let Some((title, _, _)) = crate::docs::title_of(st, &s.realm, id).await {
             evidence.push_str(&format!("Attached document (doc:{}): {}\n", clip(id, 80), clip(&title, 200)));
+            recorded(&mut evidence, a);
         }
     }
-    for id in refs.iter().rev().filter_map(|r| r.strip_prefix("decision:")?.parse().ok()).take(4) {
-        if let Some(d) = crate::decisions::get(st, id).await?
-            && d.realm == s.realm
-            && d.state == "answered"
-        {
-            let option = d.answer.as_ref().and_then(|a| a["option"].as_str()).unwrap_or_default();
-            evidence.push_str(&format!("Attached answered decision (decision:{id}): {}\n", clip(&d.title, 200)));
-            if !option.is_empty() {
-                evidence.push_str(&format!("  Chosen option: {}\n", clip(option, 200)));
-            }
-            if !d.note.trim().is_empty() {
-                evidence.push_str(&format!("  Answer note: {}\n", clip(&d.note, 400)));
-            }
+    for (id, a) in attachments("session:").filter(|(id, _)| *id != s.id.as_str()).take(4) {
+        if let Some(peer) = st.store.session(id).await?.filter(|peer| peer.realm == s.realm) {
+            let title = if peer.title.trim().is_empty() { &a.title } else { &peer.title };
+            let status = if peer.archived != 0 { "archived" } else { &peer.status };
+            evidence.push_str(&format!(
+                "Attached session (session:{}): {}\n  Session status: {}\n",
+                clip(id, 80),
+                clip(title, 200),
+                clip(status, 40)
+            ));
+            recorded(&mut evidence, a);
         }
     }
-    Ok((clip(&done, 1000), evidence))
+    let decisions: Vec<i64> = attachments("decision:").filter_map(|(id, _)| id.parse().ok()).collect();
+    for d in crate::decisions::recent_idle_answers(st, &s.realm, &s.id, &decisions).await? {
+        evidence.push_str(&format!(
+            "Related answered decision (decision:{}): {}\n  Answer origin: {}\n",
+            d.id,
+            clip(&d.title, 200),
+            d.origin
+        ));
+        if !d.option.is_empty() {
+            evidence.push_str(&format!("  Chosen option: {}\n", clip(&d.option, 200)));
+        }
+        if !d.note.trim().is_empty() {
+            evidence.push_str(&format!("  Answer note: {}\n", clip(&d.note, 400)));
+        }
+    }
+    Ok((clip(&work.done_when, 1000), evidence))
 }
 
 fn direct_input(event: &SessionEvent) -> Option<&UserMessage> {
@@ -364,8 +388,9 @@ fn message_evidence(events: &[SessionEvent]) -> String {
                 }
             }
             Some(Kind::User(u)) if received < LIMIT && !u.from_session_id.is_empty() && u.blocked.is_empty() => {
-                let from = if u.from_title.is_empty() { &u.from_session_id } else { &u.from_title };
-                evidence.push_str(&format!("[{}] Session message received from {}: {}\n", event.seq, clip(from, 100), clip(&u.text, 650)));
+                let from = clip(&u.from_session_id, 80);
+                let title = if u.from_title.is_empty() { String::new() } else { format!(" ({})", clip(&u.from_title, 100)) };
+                evidence.push_str(&format!("[{}] Session message received from {from}{title}: {}\n", event.seq, clip(&u.text, 650)));
                 received += 1;
             }
             _ => {}
@@ -495,7 +520,7 @@ async fn observe(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
             let events = &events[..=end_index];
             let start = events[..end_index].iter().rposition(|e| matches!(e.kind, Some(Kind::TurnStarted(_)))).unwrap_or(0);
             let mut digest = crate::watchers::digest(&events[start..]);
-            let (done, attachments) = attached_context(&arc, &s).await?;
+            let (done, related) = related_context(&arc, &s).await?;
             let first = events.iter().find_map(direct_input);
             let lead_brief = match topology {
                 Some(t) if first.is_none() => crate::topologies::render_lead(&arc, &s.realm, &t).await,
@@ -505,8 +530,8 @@ async fn observe(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
             let messages = message_evidence(events);
             // Use the existing prompt placeholders: edited realm prompts
             // already showing the turn also get the evidence before it.
-            if !attachments.is_empty() || !messages.is_empty() {
-                digest = format!("Related evidence (session messages newest first):\n{attachments}{messages}\nLatest turn:\n{digest}");
+            if !related.is_empty() || !messages.is_empty() {
+                digest = format!("Related evidence (decisions and session messages newest first within each):\n{related}{messages}\nLatest turn:\n{digest}");
             }
             let template = crate::prompts::get(&arc, "session.idle_check", &s.realm).await;
             let prompt = api::prompts::fill(&template, &[("objective", &context), ("turn", &digest), ("previous", &r.left_to_do)]);

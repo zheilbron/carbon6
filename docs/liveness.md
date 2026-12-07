@@ -26,8 +26,12 @@ At turn end, queued messages, running subagents, counted tasks and registered
 waits go first. A pending decision from anywhere in the tree also lets the
 session wait. When none of these is present, a short check reads the latest
 turn plus a bounded set of recent session-message receipts and replies,
-attached document titles and answered decisions. It can finish this session's
-objective after an explicit handoff, or leave it idle if it already asked for
+attached document and session details, and recent scope-related answers from
+the session tree or the work item. Agent-recorded details, deadline defaults,
+and unverified answers are not user rulings. A takeover message followed by
+a handoff reply can finish this session's objective without a separate user
+message here; it does not grant permission to publish, deploy, or widen scope.
+The check can also leave the session idle if it already asked for
 a specific user action or go-ahead. Neither starts another turn. If there's
 a new blocker for a person, including unclear scope or ownership, the head
 asks the session to open a decision card with a deadline and safe default.
