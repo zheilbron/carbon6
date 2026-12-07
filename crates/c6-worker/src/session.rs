@@ -12147,7 +12147,7 @@ mod route_tool_tests {
             async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
                 match method {
                     "session.memory_open" => {
-                        assert_eq!(params, json!({"session_id":"child", "id":"note-id"}));
+                        assert_eq!(params, json!({"session_id":"child", "id":"note-id", "offset":7}));
                         Ok(json!({"id":"note-id", "text":"live note"}))
                     }
                     "session.memory_search" => {
@@ -12180,7 +12180,7 @@ mod route_tool_tests {
         })));
         let ctx = c6_tools::ToolCtx { session, cancel: Default::default(), output: Arc::new(|_| {}), call_id: "memory".into() };
         for (name, input) in [
-            ("memory_open", json!({"id":"note-id", "session_id":"forged", "realm":"foreign"})),
+            ("memory_open", json!({"id":"note-id", "offset":7, "session_id":"forged", "realm":"foreign"})),
             ("memory_search", json!({"query":"live", "offset":12, "session_id":"forged", "realm":"foreign"})),
         ] {
             let tool = built.tools.iter().find(|t| t.spec().name == name).unwrap();

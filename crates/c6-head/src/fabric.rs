@@ -855,7 +855,8 @@ mod tests {
         sqlx::query(
             "WITH RECURSIVE ids(n) AS (VALUES(0) UNION ALL SELECT n + 1 FROM ids WHERE n < 500) \
              INSERT INTO records(id, realm, collection, fields, created_by, updated_by, created_at, updated_at) \
-             SELECT 'memory-fixture-' || n, ?, ?, json_object('text','Synthetic paging test ' || n, 'scope','folder:/synthetic/repo'), \
+             SELECT 'memory-fixture-' || n, ?, ?, json_object('text','Synthetic paging test ' || n, \
+             'scope','folder:/synthetic/repo','topic',CASE n WHEN 0 THEN 'tail-only-fixture' WHEN 500 THEN 'Tail-Only-Fixture' ELSE '' END), \
              'fixture','fixture',n,n FROM ids",
         )
         .bind(crate::realms::HOME)
@@ -865,10 +866,82 @@ mod tests {
         .unwrap();
         let opened = handle(st, worker, "session.memory_open", json!({"session_id":"session","id":"memory-fixture-0"})).await;
         assert_eq!(opened.unwrap_or_else(|e| panic!("could not open the oldest matching note: {e:#}"))["text"], "Synthetic paging test 0");
-        let tail = handle(st, worker, "session.memory_search", json!({"session_id":"session","offset":500})).await.unwrap();
-        assert_eq!(tail["notes"].as_array().unwrap().len(), 1, "{tail}");
-        assert_eq!(tail["notes"][0]["id"], "memory-fixture-0");
-        assert!(tail["next_offset"].is_null());
+        let mut params = json!({"session_id":"session"});
+        let mut seen = Vec::new();
+        loop {
+            let page = handle(st, worker, "session.memory_search", params.clone()).await.unwrap();
+            let hits = page["notes"].as_array().unwrap();
+            assert!(!hits.is_empty() && hits.len() <= 10, "{page}");
+            seen.extend(hits.iter().map(|hit| hit["id"].as_str().unwrap().to_owned()));
+            assert!(seen.len() <= 501, "too many notes while following next_offset");
+            let next = &page["next_offset"];
+            if next.is_null() {
+                break;
+            }
+            assert_eq!(next.as_u64(), Some(seen.len() as u64), "{page}");
+            params["offset"] = next.clone();
+        }
+        let expected: Vec<_> = (0..=500).rev().map(|n| format!("memory-fixture-{n}")).collect();
+        assert_eq!(seen, expected, "browsing from the first page should visit all 501 IDs in order, without gaps or repeats");
+        for (topic, ids) in [
+            ("tail-only-fixture", json!(["memory-fixture-0"])),
+            ("Tail-Only-Fixture", json!(["memory-fixture-500"])),
+            ("tail-only", json!([])),
+        ] {
+            let page = handle(st, worker, "session.memory_search", json!({"session_id":"session","topic":topic})).await.unwrap();
+            let hits: Vec<_> = page["notes"].as_array().unwrap().iter().map(|hit| &hit["id"]).collect();
+            assert_eq!(json!(hits), ids, "an exact topic filter should reach even the oldest eligible note: {page}");
+            assert!(page["next_offset"].is_null(), "{page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_open_reassembles_long_preexisting_text_from_utf8_byte_offsets() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = WorkerId::new();
+        sqlx::query("UPDATE sessions SET worker_id = ?, realm = ? WHERE id = 'session'")
+            .bind(worker.to_string())
+            .bind(crate::realms::HOME)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        // Pre-existing notes can be longer than the current settings editor's
+        // limit. The first 8 KiB would end inside a four-byte codepoint.
+        let text = format!("{}a{}TAIL", "é".repeat(4095), "🧪".repeat(2050));
+        sqlx::query(
+            "INSERT INTO records(id, realm, collection, fields, created_by, updated_by, created_at, updated_at) \
+             VALUES ('memory-fixture-long', ?, ?, ?, 'fixture', 'fixture', 1, 1)",
+        )
+        .bind(crate::realms::HOME)
+        .bind(crate::lists::MEMORY)
+        .bind(json!({"text":text}).to_string())
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+        let mut params = json!({"session_id":"session","id":"memory-fixture-long"});
+        let mut reconstructed = String::new();
+        let mut chunks = 0;
+        loop {
+            let note = handle(st, worker, "session.memory_open", params.clone()).await.unwrap();
+            assert_eq!(note["id"], "memory-fixture-long");
+            let chunk = note["text"].as_str().unwrap();
+            assert!(!chunk.is_empty() && chunk.len() <= 8192);
+            reconstructed.push_str(chunk);
+            chunks += 1;
+            assert!(reconstructed.len() <= text.len());
+            if note["next_offset"].is_null() {
+                break;
+            }
+            assert_eq!(note["next_offset"].as_u64(), Some(reconstructed.len() as u64));
+            assert!(text.is_char_boundary(reconstructed.len()));
+            params["offset"] = note["next_offset"].clone();
+        }
+        assert_eq!(chunks, 3);
+        assert!(reconstructed == text, "opening each chunk must reconstruct the entire note byte for byte");
+        params["offset"] = json!(1);
+        let err = handle(st, worker, "session.memory_open", params).await.unwrap_err();
+        assert!(err.to_string().contains("UTF-8"), "{err:#}");
     }
 
     fn synthetic_folder(path: &str, bytes: u64, partial: bool, active: bool) -> MachineBuildFolder {
