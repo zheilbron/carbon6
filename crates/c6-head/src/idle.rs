@@ -799,6 +799,112 @@ mod tests {
         ]
     }
 
+    #[tokio::test]
+    async fn keep_going_sees_unattached_rulings_and_a_handoff_requested_by_the_successor() {
+        let (_dir, head, mock, work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let home = crate::realms::HOME;
+        sqlx::query("UPDATE records SET fields = json_set(fields, '$.done_when', 'Publish the parser PR.') WHERE id = ?")
+            .bind(&work)
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        for (id, parent, title) in [("successor", None, "Parser review successor"), ("child", Some("session"), "Review child")] {
+            sqlx::query(
+                "INSERT INTO sessions (id, parent_id, parent_call_id, worker_id, title, cwd, connection_id, model, status, created_at, updated_at, realm) \
+                         VALUES (?, ?, ?, '', ?, '', 'api', 'fixture', 'idle', 2, 2, ?)",
+            )
+            .bind(id)
+            .bind(parent)
+            .bind(parent.map(|_| "delegate"))
+            .bind(title)
+            .bind(home)
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        }
+        crate::work::attach_by(
+            st,
+            &work,
+            &api::work::WorkRef { reference: "session:successor".into(), ..Default::default() },
+            "session:session",
+        )
+        .await
+        .unwrap();
+        // Use persisted answer fields without delivering a decision wake-up to
+        // the test session (the replay supplies the turns explicitly).
+        let local = "Local review before any PR.";
+        let default = "Leave the fixture unchanged.";
+        let answers = [
+            (home, "session", "Where should we review?", "answered", "carbon6", json!({"_browser_note": local, "option": null}), local),
+            (home, "child", "What if the deadline passes?", "expired", "its deadline", json!({"option": default}), ""),
+            (home, "successor", "Unrelated answer must not leak", "answered", "token", json!({"option": "unrelated"}), ""),
+            ("other-realm", "session", "Foreign answer must not leak", "answered", "token", json!({"option": "foreign"}), ""),
+            (home, "child", "Which fixture should we use?", "answered", "carbon6", json!({"option": "Local fixture"}), ""),
+        ];
+        for (i, (realm, source, title, state, via, answer, note)) in answers.into_iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO decisions (kind, title, document, context, source, realm, ref, created_at, updated_at, \
+                        state, answered_via, answer, note, answered_at) VALUES ('question', ?, '', ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)",
+            )
+            .bind(title)
+            .bind(json!({"session": source}).to_string())
+            .bind(format!("session:{source}"))
+            .bind(realm)
+            .bind(format!("session:{source}:fixture-{i}"))
+            .bind(state)
+            .bind(via)
+            .bind(answer.to_string())
+            .bind(note)
+            .bind(i as i64 + 1)
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        }
+        let old = "Publish just the parser PR.";
+        let takeover = "The user asked me to take over the parser work. Please send the handoff.";
+        let handoff = "Here are the parser changes. You're taking over the local review.";
+        let mut events = vec![
+            user(old),
+            start(),
+            agent("The parser change is ready."),
+            end(),
+            Kind::User(UserMessage {
+                text: takeover.into(),
+                from_session_id: "successor".into(),
+                from_title: "Parser review successor".into(),
+                ..Default::default()
+            }),
+            start(),
+        ];
+        events.extend(send("message_session", "handoff", handoff, false));
+        events.extend([agent("I sent the handoff."), end()]);
+        let (r, prompt) = checked(st, &mock, events, "done", "The successor took over.").await;
+        assert!(prompt.contains(local), "the check missed the session's unattached ruling: {prompt}");
+        assert!(prompt.contains(old), "the earlier scope was lost: {prompt}");
+        assert!(prompt.contains(takeover) && prompt.contains(handoff), "the check missed the handoff exchange: {prompt}");
+        assert!(
+            prompt.contains("Attached session (session:successor): Parser review successor"),
+            "the check missed the attached successor: {prompt}"
+        );
+        assert!(
+            prompt.contains("Answer origin: deadline default (not a user ruling)") && prompt.contains(default),
+            "distinguish default from ruling: {prompt}"
+        );
+        assert!(prompt.contains("Answer origin: API/internal or unverified"), "do not mistake API answers for user rulings: {prompt}");
+        assert!(
+            !prompt.contains("Unrelated answer") && !prompt.contains("Foreign answer"),
+            "exclude unrelated and foreign decisions: {prompt}"
+        );
+        assert_eq!(r.state, "done");
+        assert_eq!(r.turns, 0);
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM commands WHERE session_id = 'session' AND id LIKE 'idle:%'")
+            .fetch_one(st.store.pool())
+            .await
+            .unwrap();
+        assert_eq!(pending, 0, "a completed handoff must not start a turn");
+    }
+
     async fn checked(st: &HeadState, mock: &MockLlm, kinds: impl IntoIterator<Item = Kind>, verdict: &str, why: &str) -> (Idle, String) {
         checked_reply(st, mock, kinds, json!({"verdict": verdict, "why": why, "left": ""})).await
     }
