@@ -5323,8 +5323,11 @@ impl Actor {
                 self.running_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             let held_background = background_liveness_counts(&self.session_tools.background.list()).0 > 0;
-            let idle_until =
-                self.claude.as_ref().filter(|_| running.is_none() && !held_background).and_then(|p| p.idle_until(self.claude_idle()));
+            let idle_until = self
+                .claude
+                .as_ref()
+                .filter(|p| running.is_none() && !held_background && !p.reset_waiting_for_transcript())
+                .and_then(|p| p.idle_until(self.claude_idle()));
             // Claude Code's tasks that ended while it waited, if it doesn't
             // start a turn for them by itself.
             let wake_at =
@@ -8072,8 +8075,8 @@ impl Actor {
             self.journal.prepare_claude_rewind_owned(sid, &reset, self.writer.ownership_epoch).await?;
             // Until ready confirms the actual fork ID this runtime must not
             // survive a worker restart or be ordinarily adopted. Startup
-            // rejects an interrupted destructive attempt; the next quiet
-            // turn promotes a confirmed branch to held transport.
+            // rejects an interrupted destructive attempt. A confirmed branch
+            // can be promoted once its native transcript is on disk.
             let mut p = match Process::spawn_with(
                 &bin,
                 launch,
@@ -9143,9 +9146,9 @@ async fn claude_turn(
                 && !private
                 && (p.replacement_ready(&launch) || (worth_trimming && p.trim_quiet())))
     }) {
-        // A reset initializes non-held until its branch is confirmed. Promote
-        // that quiet process to restart-surviving transport on its next turn;
-        // this alone is not a settings/worker change to announce.
+        // A reset initializes on a pipe. Once its native transcript exists,
+        // a quiet process can move to restart-surviving transport. Promotion
+        // alone is not a settings/worker change to announce.
         restarted = !private && p.launch() != &launch;
         promoted = !private && !p.is_held();
         if let Err(e) = p.close_for_replacement().await {
@@ -9254,14 +9257,24 @@ async fn claude_turn(
         sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
         return Ok(None);
     }
-    if end.no_conversation
-        && let Some(bin) = &bin
-    {
+    if end.no_conversation {
         retry_resume = false;
         // The initial inputs already have User/TurnStarted receipts and are
         // replayed below with opened=true. Only unrecorded joining inputs
         // return to the inbox, before fallible cleanup can consume Process.
         inbox.lock().unwrap().requeue(p.take_unsent());
+        // The first send after Rewind can use the initialized pipe rather
+        // than a process spawned for this turn. Keep the same fallback if
+        // that resumed process also exits before taking the input.
+        let Some(bin) = bin.or_else(crate::claude_code::find_claude) else {
+            sink.append(session_event::Kind::Error(ErrorEvent {
+                message: "Claude Code: No conversation found with session ID. Claude Code is no longer installed on this worker or on its PATH."
+                    .into(),
+            }))
+            .await?;
+            sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;
+            return Ok(None);
+        };
         let admission = if let Err(e) = p.close_for_replacement().await {
             retirement(e).await?;
             let admission = crate::claude_code::replacement_admission(&journal, session, cancel).await?;
@@ -9277,7 +9290,7 @@ async fn claude_turn(
         let next = next_credential.ok();
         let spawn = async {
             let next = next.context("Could not check Claude Code credentials with the head")?;
-            spawn_claude_turn_process(bin, launch.clone(), false, cwd, model, stdin, register(), observer.clone(), claude_dir, next).await
+            spawn_claude_turn_process(&bin, launch.clone(), false, cwd, model, stdin, register(), observer.clone(), claude_dir, next).await
         };
         p = match spawn.await {
             Ok(p) => p,

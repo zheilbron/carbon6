@@ -725,6 +725,9 @@ pub(crate) struct Process {
     launch: Launch,
     /// Started with `--resume`.
     resumed: bool,
+    /// A Rewind handshake selected this conversation in memory. It may not
+    /// be available to a different process until Claude has saved it.
+    initialized_reset: bool,
     model: String,
     mapper: Mapper,
     /// Inputs written that Claude Code has not taken yet, oldest first.
@@ -2593,10 +2596,9 @@ impl Process {
         !self.resumed && self.mapper.turn == 0
     }
 
-    /// The SDK's no-model initialization handshake. In print mode Claude
-    /// loads/validates the requested resume before acknowledging initialize.
-    /// This also detects the hidden cutoff flag on versions that omit it from
-    /// --help: an unsupported flag exits instead of acknowledging the reset.
+    /// The SDK's no-model initialization handshake for Rewind. This detects
+    /// an unsupported cutoff flag, but an acknowledgement doesn't establish
+    /// that another process can already resume the selected conversation.
     pub async fn ready(&mut self, session_id: &str) -> anyhow::Result<String> {
         self.track().await?;
         let source = self.launch.conversation.clone();
@@ -2638,6 +2640,7 @@ impl Process {
         self.launch.conversation = confirmed_id.clone();
         self.launch.extra_args.clear();
         self.mapper.scope = confirmed_id.clone();
+        self.initialized_reset = true;
         Ok(confirmed_id)
     }
 
@@ -2893,6 +2896,7 @@ impl Process {
             pgid,
             launch,
             resumed: resume,
+            initialized_reset: false,
             model: model.to_owned(),
             mapper,
             unconfirmed: Default::default(),
@@ -3309,6 +3313,7 @@ echo "$code" > "$C6_HELD_CODE""#
             pgid: Some(pg),
             launch,
             resumed: true,
+            initialized_reset: false,
             model: model.to_owned(),
             mapper,
             unconfirmed: Default::default(),
@@ -3798,11 +3803,24 @@ echo "$code" > "$C6_HELD_CODE""#
             && !self.native_reply_pending
     }
 
+    /// A handshake alone isn't enough: the branch must have its own native
+    /// transcript (not the source's file) before ordinary promotion or idle
+    /// retirement can safely leave the next turn to a different process.
+    pub(crate) fn reset_waiting_for_transcript(&self) -> bool {
+        self.initialized_reset
+            && !self
+                .transcripts
+                .as_ref()
+                .and_then(|root| transcript_of(root, &self.cwd, &self.launch.conversation))
+                .and_then(|path| std::fs::metadata(path).ok())
+                .is_some_and(|meta| meta.len() > 0)
+    }
+
     /// Changed launch settings (including cache defaults) wait until no turn,
     /// unconfirmed input or background task can be lost. Quiet non-held
-    /// processes are also promoted to the restart-surviving transport.
+    /// processes with resumable history are also promoted to held transport.
     pub(crate) fn replacement_ready(&self, launch: &Launch) -> bool {
-        (self.launch() != launch || !self.is_held()) && self.trim_quiet()
+        self.trim_quiet() && (self.launch() != launch || (!self.is_held() && !self.reset_waiting_for_transcript()))
     }
 
     pub(crate) fn uses_credential(&self, credential: &CliCredential) -> bool {
@@ -5584,7 +5602,22 @@ impl Mapper {
                 if v["is_error"].as_bool().unwrap_or(false) && self.interrupted {
                     self.result = Some(TurnEndReason::Interrupted);
                 } else if v["is_error"].as_bool().unwrap_or(false) {
-                    let msg = v["result"].as_str().filter(|s| !s.is_empty()).or(v["subtype"].as_str()).unwrap_or("error").to_owned();
+                    // A structured execution failure can carry its real
+                    // cause in `errors`, not `result`. Surface only this
+                    // recognized diagnostic, not raw CLI output or IDs.
+                    const MISSING_RESUME: &str = "No conversation found with session ID";
+                    let missing = std::iter::once(&v["result"])
+                        .chain(v["errors"].as_array().into_iter().flatten())
+                        .filter_map(Value::as_str)
+                        .any(|s| {
+                            let s = s.trim();
+                            s.strip_prefix("Error: ").unwrap_or(s).starts_with(MISSING_RESUME)
+                        });
+                    let msg = if missing {
+                        MISSING_RESUME
+                    } else {
+                        v["result"].as_str().filter(|s| !s.is_empty()).or(v["subtype"].as_str()).unwrap_or("error")
+                    };
                     sink.append(session_event::Kind::Error(ErrorEvent { message: format!("Claude Code: {msg}") })).await?;
                     self.result = Some(TurnEndReason::Error);
                 } else {
