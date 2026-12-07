@@ -1192,9 +1192,15 @@ async fn into_realm(st: &HeadState, op: &Op, args: &mut Value, unsealed: bool) -
         Value::Number(n) => n.to_string(),
         _ => String::new(),
     };
-    let named = [&args["body"]["realm"], &args["realm"]]
-        .into_iter()
-        .find_map(|r| r.as_str().map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned));
+    // The approval must show the query target when supplied, even if the
+    // body names a different realm.
+    let query_realm = args.get("realm").filter(|_| catalog::accepts_query_realm(op));
+    let named = match query_realm {
+        Some(value) => Some(catalog::realm_id(value).ok_or_else(|| format!("{} requires a non-empty realm ID", op.name))?),
+        None => [&args["body"]["realm"], &args["realm"]]
+            .into_iter()
+            .find_map(|r| r.as_str().map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned)),
+    };
     let text = |k: &str| args["body"][k].as_str().map(str::trim).unwrap_or("").to_owned();
     let (name, id) = (param("name"), param("id"));
     // Its realm, and what it acts on.

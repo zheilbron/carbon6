@@ -5653,6 +5653,14 @@ async fn call_catalog(
     Json(c): Json<api::CatalogCall>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let op = crate::catalog::find(&c.op).ok_or_else(|| ApiErr(StatusCode::NOT_FOUND, format!("no operation {:?}", c.op)))?;
+    if let Some(realm) = c.input.get("realm") {
+        if !crate::catalog::accepts_input_realm(op) {
+            return Err(ApiErr(StatusCode::BAD_REQUEST, format!("{} does not accept a top-level realm; see its input schema", op.name)));
+        }
+        if crate::catalog::realm_id(realm).is_none() {
+            return Err(ApiErr(StatusCode::BAD_REQUEST, format!("{} requires a non-empty realm ID when realm is supplied", op.name)));
+        }
+    }
     if op.effect == crate::catalog::Effect::Destructive && !c.confirmed {
         return Err(ApiErr(StatusCode::CONFLICT, format!("{} is destructive ({}); confirm to run it", op.name, op.summary)));
     }
