@@ -12138,6 +12138,61 @@ mod route_tool_tests {
     }
 
     #[tokio::test]
+    async fn codex_memory_lookup_calls_the_head_for_the_actual_child() {
+        use serde_json::{Value, json};
+
+        struct LookupHead;
+        #[async_trait]
+        impl crate::link::LocalHead for LookupHead {
+            async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+                match method {
+                    "session.memory_open" => {
+                        assert_eq!(params, json!({"session_id":"child", "id":"note-id"}));
+                        Ok(json!({"id":"note-id", "text":"live note"}))
+                    }
+                    "session.memory_search" => {
+                        assert_eq!(params, json!({"session_id":"child", "query":"live", "offset":12}));
+                        Ok(json!({"notes":[{"id":"note-id","preview":"live note"}], "next_offset":null}))
+                    }
+                    other => panic!("unexpected method {other}"),
+                }
+            }
+            async fn credential(&self, _: &str) -> c6_proto::CredentialGrant {
+                panic!("memory lookup does not need a provider credential")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec = CreateSession { tools: vec!["MemoryOpen".into(), "MemorySearch".into()], ..spec() };
+        let built = build_tools(&spec, dir.path(), ToolProfile::Codex, &[], &[]).await;
+        let mut names: Vec<_> = built.tools.iter().map(|t| t.spec().name).collect();
+        names.sort();
+        assert_eq!(names, ["memory_open", "memory_search"], "Codex tool profile and routing allowlist");
+        let link = Arc::new(HeadLink::local(Arc::new(LookupHead)));
+        let parent =
+            Arc::new(SessionHead { link: link.clone(), session_id: "parent".into(), on_behalf_of: "parent".into(), inherited: None });
+        let session = Arc::new(SessionTools::new(dir.path().to_owned()));
+        session.set_head(Some(Arc::new(SessionHead {
+            link,
+            session_id: "child".into(),
+            on_behalf_of: "parent".into(),
+            inherited: Some(parent),
+        })));
+        let ctx = c6_tools::ToolCtx { session, cancel: Default::default(), output: Arc::new(|_| {}), call_id: "memory".into() };
+        for (name, input) in [
+            ("memory_open", json!({"id":"note-id", "session_id":"forged", "realm":"foreign"})),
+            ("memory_search", json!({"query":"live", "offset":12, "session_id":"forged", "realm":"foreign"})),
+        ] {
+            let tool = built.tools.iter().find(|t| t.spec().name == name).unwrap();
+            let out = tool.call(&ctx, input).await;
+            assert!(!out.is_error && out.content.contains("live note"), "{out:?}");
+        }
+        let spec = CreateSession { tools: vec!["Remember".into()], ..spec };
+        let built = build_tools(&spec, dir.path(), ToolProfile::Codex, &[], &[]).await;
+        assert_eq!(built.tools.iter().map(|t| t.spec().name).collect::<Vec<_>>(), ["remember"]);
+    }
+
+    #[tokio::test]
     async fn codex_subagents_offer_agents_connections_and_templates_and_obey_depth_and_tool_limits() {
         use serde_json::json;
 

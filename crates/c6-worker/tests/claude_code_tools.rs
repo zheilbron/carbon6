@@ -46,6 +46,10 @@ while read -r line; do
   printf '%s\n' '{"type":"system","subtype":"init"}'
   echo_of "$line"
   case "$line" in
+    *LOOKUP*)
+      post '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"MemorySearch","arguments":{"query":"build runs"}}}' > memory-search.json
+      post "$(printf '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"MemoryOpen","arguments":{"id":"%s"}}}' "$(cat memory-id.txt)")" > memory-open.json
+      say "Looked up the note."; done_ok;;
     *BGSTART*)
       printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"bg1","description":"Build","task_type":"local_bash"}'
       say "Started."; done_ok;;
@@ -146,6 +150,8 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
     // A note for the memory guidance to carry.
     let r = http.post(format!("{api}/memories")).json(&json!({"text": "The build runs on thalassa."})).send().await.unwrap();
     assert!(r.status().is_success(), "{}", r.status());
+    let note: Value = r.json().await.unwrap();
+    std::fs::write(project.path().join("memory-id.txt"), note["id"].as_str().unwrap()).unwrap();
 
     let s: Value = http
         .post(format!("{api}/sessions"))
@@ -230,11 +236,23 @@ async fn claude_code_gets_carbon6s_tools_and_takes_up_changes() {
 
     // Automatic: every carbon6 tool the session has.
     choose(json!({"automatic": true, "tools": []})).await;
-    send("auto").await;
+    send("auto LOOKUP").await;
     turns_ended(7).await;
     assert_eq!(spawns(), 3);
     let names: Vec<String> = offered().into_iter().map(|(n, _)| n).collect();
     assert!(names.len() > 4 && names.contains(&"TaskPropose".to_owned()) && names.contains(&"Work".to_owned()), "{names:?}");
+    for name in ["MemoryOpen", "MemorySearch"] {
+        assert!(names.iter().any(|n| n == name), "missing Claude Code MCP tool {name}: {names:?}");
+    }
+    let memory_result = |name| -> Value {
+        let reply: Value = serde_json::from_str(&file(name)).unwrap();
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap_or_else(|| panic!("{reply}"))).unwrap()
+    };
+    let opened = memory_result("memory-open.json");
+    let searched = memory_result("memory-search.json");
+    assert_eq!(opened["text"], "The build runs on thalassa.");
+    assert_eq!(searched["notes"][0]["id"], note["id"]);
     assert!(offered().iter().any(|(n, up)| n == "TaskPropose" && *up), "the defaults up front");
     assert_eq!(restarts().await, 2);
 

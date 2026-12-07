@@ -841,6 +841,36 @@ pub async fn get_granted(st: &HeadState, realm: &str, by: &str, params: Value) -
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn memory_lookup_reaches_the_oldest_of_501_eligible_notes() {
+        let (_dir, head, _mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = WorkerId::new();
+        sqlx::query("UPDATE sessions SET worker_id = ?, realm = ?, folder = '/synthetic/repo/subdir' WHERE id = 'session'")
+            .bind(worker.to_string())
+            .bind(crate::realms::HOME)
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "WITH RECURSIVE ids(n) AS (VALUES(0) UNION ALL SELECT n + 1 FROM ids WHERE n < 500) \
+             INSERT INTO records(id, realm, collection, fields, created_by, updated_by, created_at, updated_at) \
+             SELECT 'memory-fixture-' || n, ?, ?, json_object('text','Synthetic paging test ' || n, 'scope','folder:/synthetic/repo'), \
+             'fixture','fixture',n,n FROM ids",
+        )
+        .bind(crate::realms::HOME)
+        .bind(crate::lists::MEMORY)
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+        let opened = handle(st, worker, "session.memory_open", json!({"session_id":"session","id":"memory-fixture-0"})).await;
+        assert_eq!(opened.unwrap_or_else(|e| panic!("could not open the oldest matching note: {e:#}"))["text"], "Synthetic paging test 0");
+        let tail = handle(st, worker, "session.memory_search", json!({"session_id":"session","offset":500})).await.unwrap();
+        assert_eq!(tail["notes"].as_array().unwrap().len(), 1, "{tail}");
+        assert_eq!(tail["notes"][0]["id"], "memory-fixture-0");
+        assert!(tail["next_offset"].is_null());
+    }
+
     fn synthetic_folder(path: &str, bytes: u64, partial: bool, active: bool) -> MachineBuildFolder {
         MachineBuildFolder { path: path.into(), bytes, partial, active, cargo_target: true, ..Default::default() }
     }
