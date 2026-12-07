@@ -9651,65 +9651,274 @@ fn yes() -> bool {
     true
 }
 
-/// The memory section of a new session's system prompt: the notes whose
-/// scope matches its labels (most specific first, newest first, within a
-/// budget), and how to keep them current.
-pub(crate) fn memory_section(spec: &CreateSession, labels: &[String], tools: &[Arc<dyn Tool>]) -> String {
-    const BUDGET: usize = 8000;
-    #[derive(serde::Deserialize)]
-    struct Note {
-        id: String,
-        #[serde(default)]
-        scope: String,
-        text: String,
-        #[serde(default)]
-        updated_at: i64,
+const MEMORY_HEADING: &str = "\n\n# Memory\n\n";
+const MEMORY_BYTES: usize = 8000;
+const MEMORY_PIN_BYTES: usize = 4000;
+const MEMORY_PREVIEW_BYTES: usize = 240;
+const MEMORY_TOPIC_BYTES: usize = 96;
+const MEMORY_TOPICS: usize = 12;
+const MEMORY_OTHER_PREVIEWS: usize = 3;
+const MEMORY_LABEL_HINT_BYTES: usize = 512;
+
+#[derive(serde::Deserialize)]
+struct PromptMemory {
+    id: String,
+    text: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    updated_at: i64,
+    summary: Option<String>,
+    always: Option<bool>,
+    topic: Option<String>,
+    #[serde(default, rename = "_memory_scope_verified")]
+    scope_verified: bool,
+    #[serde(default, rename = "_memory_snapshot_omitted")]
+    omitted: usize,
+    #[serde(default, rename = "_memory_snapshot_topics")]
+    omitted_topics: Vec<PromptMemoryTopic>,
+}
+
+#[derive(serde::Deserialize)]
+struct PromptMemoryTopic {
+    topic: String,
+    count: usize,
+}
+
+impl PromptMemory {
+    fn row(&self, text: &str) -> String {
+        let scope = if self.scope.is_empty() { "all" } else { &self.scope };
+        format!("- [{}] ({scope}) {text}\n", self.id)
     }
-    let mut notes: Vec<Note> = serde_json::from_str::<Vec<Note>>(&spec.memories_json)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|n| n.scope.is_empty() || c6_api::labels::label_matches(&n.scope, labels))
-        .collect();
+
+    fn full_row(&self) -> String {
+        // This exact format (including LF → space) is also the pin cap's
+        // wire contract with the head. Don't truncate or rewrite full text.
+        self.row(&self.text.replace('\n', " "))
+    }
+
+    fn preview_row(&self) -> String {
+        let one_line = |text: &str| text.replace(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'], " ");
+        let summary = one_line(self.summary.as_deref().unwrap_or_default().trim());
+        let preview = if !summary.is_empty() && summary.len() <= MEMORY_PREVIEW_BYTES {
+            summary
+        } else {
+            // A period inside a domain, version, or path is not a sentence
+            // break. CJK sentence punctuation needs no following space.
+            let text = self.text.trim();
+            let end = text.char_indices().find_map(|(i, ch)| {
+                let next = i + ch.len_utf8();
+                (matches!(ch, '。' | '！' | '？')
+                    || matches!(ch, '.' | '!' | '?') && text[next..].starts_with(char::is_whitespace))
+                .then_some(next)
+            });
+            let first = &text[..end.unwrap_or(text.len())];
+            if !first.is_empty() && first.len() <= MEMORY_PREVIEW_BYTES {
+                one_line(first)
+            } else {
+                "(full text not in this prompt)".to_owned()
+            }
+        };
+        self.row(&preview)
+    }
+}
+
+/// The same note rows and budgets for carbon6's own loop (including Codex's
+/// tool profile) and Claude Code. Only tool availability/naming differs.
+pub(crate) fn memory_section(spec: &CreateSession, labels: &[String], tools: &[Arc<dyn Tool>]) -> String {
+    render_memory_section(spec, labels, tools, false)
+}
+
+fn render_memory_section(spec: &CreateSession, labels: &[String], tools: &[Arc<dyn Tool>], bridge: bool) -> String {
+    let mut notes: Vec<PromptMemory> = serde_json::from_str(&spec.memories_json).unwrap_or_default();
+    let marker = notes.iter().position(|n| n.id.is_empty() && n.text.is_empty() && n.omitted != 0).map(|i| notes.remove(i));
+    // New snapshots have already used the head's complete session labels,
+    // including memberships and aliases not available on the worker. Old
+    // snapshots still require the existing worker-side scope check.
+    notes.retain(|n| !n.id.is_empty() && (n.scope_verified || n.scope.is_empty() || c6_api::labels::label_matches(&n.scope, labels)));
     notes.sort_by_key(|n| (n.scope.is_empty(), std::cmp::Reverse(n.updated_at)));
-    let shown: Vec<String> = c6_api::labels::display_labels(labels);
-    let remember = has_tool(tools, "remember");
-    let forget = has_tool(tools, "forget");
-    let mut s = if remember && forget {
-        format!(
-            "\n\n# Memory\n\nNotes kept across sessions. They may be out of date: trust what you observe, and keep them current. When you learn \
-         something durable (how a machine or project is set up, where things are, the user's preferences), save it with the remember \
-         tool, scoped to one of this session's labels ({}) or to every session; correct a note by passing its id as replaces, and \
-         remove wrong ones with forget.\n",
-            shown.join(", ")
-        )
+
+    let tool = |canonical: &str| {
+        let allowed = [canonical.to_owned()];
+        tools.iter().find_map(|t| {
+            let name = t.spec().name;
+            c6_tools::tool_allowed(&allowed, &name).then(|| if bridge { format!("mcp__carbon6__{name}") } else { name })
+        })
+    };
+    let (remember, forget, open, search) = (tool("remember"), tool("forget"), tool("memory_open"), tool("memory_search"));
+    if bridge && notes.is_empty() && marker.is_none() && [&remember, &forget, &open, &search].iter().all(|t| t.is_none()) {
+        return String::new();
+    }
+
+    // Keep the legacy small-note payload, including its mutation guidance.
+    // The heading counts toward the budget; this introductory guidance does not.
+    let mut out = format!("{MEMORY_HEADING}Notes kept across sessions. They may be out of date: trust what you observe");
+    if let (Some(remember), Some(forget)) = (&remember, &forget) {
+        let shown = memory_label_hint(labels);
+        out.push_str(&format!(
+            ", and keep them current. When you learn something durable (how a machine or project is set up, where things are, \
+             the user's preferences), save it with the {remember} tool, scoped to one of this session's labels ({shown}) or to \
+             every session; correct a note by passing its id as replaces, and remove wrong ones with {forget}."
+        ));
     } else {
-        let mut s = "\n\n# Memory\n\nNotes kept across sessions. They may be out of date: trust what you observe.".to_owned();
-        if remember {
-            s.push_str(&format!(
-                " When you learn something durable, save it with the remember tool, scoped to one of this session's labels ({}) or to every session; correct a note by passing its id as replaces.",
-                shown.join(", ")
+        out.push('.');
+        if let Some(remember) = remember {
+            let shown = memory_label_hint(labels);
+            out.push_str(&format!(
+                " When you learn something durable, save it with the {remember} tool, scoped to one of this session's labels ({shown}) \
+                 or to every session; correct a note by passing its id as replaces."
             ));
         }
-        if forget {
-            s.push_str(" Remove wrong notes with forget.");
+        if let Some(forget) = forget {
+            out.push_str(&format!(" Remove wrong notes with {forget}."));
         }
-        s.push('\n');
-        s
+    }
+    out.push('\n');
+    if notes.is_empty() && marker.is_none() {
+        out.push_str("\n(No notes yet.)\n");
+        return out;
+    }
+
+    let budget = MEMORY_BYTES - MEMORY_HEADING.len();
+    if marker.is_none() {
+        let mut full = String::new();
+        if notes.iter().all(|n| append_memory(&mut full, &n.full_row(), budget)) {
+            out.push_str(&full);
+            return out;
+        }
+    }
+
+    let omitted = marker.as_ref().map_or(0, |m| m.omitted);
+    let total = notes.len().saturating_add(omitted);
+    let noun = if total == 1 { "note" } else { "notes" };
+    let mut index = if omitted == 0 {
+        format!("\n{total} matching {noun}; not all full text fits here.\n")
+    } else {
+        format!("\n{total} matching {noun} ({omitted} not in the snapshot).\n")
     };
-    if notes.is_empty() {
-        s.push_str("\n(No notes yet.)\n");
+    if let Some(name) = &open {
+        index.push_str(&format!("Use `{name}` with `id` for current full text.\n"));
     }
-    let mut used = 0;
-    for n in notes {
-        let line = format!("- [{}] ({}) {}\n", n.id, if n.scope.is_empty() { "all" } else { &n.scope }, n.text.replace('\n', " "));
-        used += line.len();
-        if used > BUDGET {
-            s.push_str("- (more notes not shown)\n");
-            break;
+    if let Some(name) = &search {
+        index.push_str(&format!(
+            "Use `{name}` with `query` or an exact `topic`, or page without filters (including for Other). \
+             Pass a non-null `next_offset` as `offset` to continue.\n"
+        ));
+    } else if open.is_some() {
+        index.push_str("Live memory search is not available in this session.\n");
+    } else {
+        index.push_str("Live memory lookup is not available in this session.\n");
+    }
+
+    let mut pins = String::new();
+    let previews: Vec<_> =
+        notes.iter().filter(|n| n.always != Some(true) || !append_memory(&mut pins, &n.full_row(), MEMORY_PIN_BYTES)).collect();
+    if !pins.is_empty() {
+        index.push_str("\n## Always (full text)\n\n");
+        index.push_str(&pins);
+    }
+    let available = budget - index.len();
+    if omitted == 0 {
+        let mut summaries = "\n## Note previews\n\nSummaries or pointers, not full text.\n".to_owned();
+        if previews.iter().all(|n| append_memory(&mut summaries, &n.preview_row(), available)) {
+            out.push_str(&index);
+            out.push_str(&summaries);
+            return out;
         }
-        s.push_str(&line);
     }
-    s
+    let omitted_topics = marker.as_ref().map_or(&[][..], |m| m.omitted_topics.as_slice());
+    out.push_str(&index);
+    out.push_str(&memory_topic_directory(&previews, omitted_topics, omitted, available));
+    out
+}
+
+fn append_memory(out: &mut String, row: &str, budget: usize) -> bool {
+    if row.len() > budget.saturating_sub(out.len()) {
+        return false;
+    }
+    out.push_str(row);
+    true
+}
+
+fn memory_label_hint(labels: &[String]) -> String {
+    let mut hint = String::new();
+    let suffix = "…";
+    let mut more = false;
+    for label in c6_api::labels::display_labels(labels) {
+        let separator = if hint.is_empty() { "" } else { ", " };
+        if hint.len() + separator.len() + label.len() > MEMORY_LABEL_HINT_BYTES - suffix.len() - 2 {
+            more = true;
+            continue;
+        }
+        hint.push_str(separator);
+        hint.push_str(&label);
+    }
+    if more {
+        if !hint.is_empty() {
+            hint.push_str(", ");
+        }
+        hint.push_str(suffix);
+    }
+    hint
+}
+
+fn memory_topic_directory(notes: &[&PromptMemory], omitted_topics: &[PromptMemoryTopic], omitted: usize, budget: usize) -> String {
+    let mut counts = HashMap::<&str, usize>::new();
+    let usable = |name: &str| !name.trim().is_empty() && name.len() <= MEMORY_TOPIC_BYTES && !name.chars().any(char::is_control);
+    for topic in omitted_topics.iter().take(MEMORY_TOPICS).filter(|t| usable(&t.topic)) {
+        counts.insert(&topic.topic, topic.count.min(omitted));
+    }
+    for name in notes.iter().filter_map(|n| n.topic.as_deref()).filter(|name| usable(name)) {
+        let count = counts.entry(name).or_default();
+        *count = count.saturating_add(1);
+    }
+    let mut topics: Vec<_> = counts.into_iter().collect();
+    topics.sort_unstable_by(|(a, a_count), (b, b_count)| b_count.cmp(a_count).then_with(|| a.cmp(b)));
+    topics.truncate(MEMORY_TOPICS);
+
+    let total = notes.len().saturating_add(omitted);
+    let mut directory = "\n## Topic directory\n\nCounts exclude full notes above. Any previews below are samples.\n".to_owned();
+    let mut other_count = total;
+    for (name, count) in &topics {
+        // Even if every byte needs JSON escaping, the directory for 12
+        // topics fits in the space after full pins and the index heading.
+        let exact = serde_json::to_string(name).expect("serializing a topic string cannot fail");
+        let count = (*count).min(other_count);
+        directory.push_str(&format!("- Topic {exact}: {count}\n"));
+        other_count -= count;
+    }
+    // Residual includes the head's explicit Other plus any topics folded
+    // here by the renderer, and legacy markers with no directory metadata.
+    if other_count > 0 {
+        directory.push_str(&format!("- Other: {other_count}\n"));
+    }
+
+    // Budget directory and counts first; don't let one prolific topic or
+    // untagged notes crowd out every other preview. A topic's previews stay
+    // in the original scope/recency order; show at most three from Other.
+    let mut previews = vec![Vec::new(); topics.len() + 1];
+    for note in notes {
+        let i = topics.iter().position(|(name, _)| note.topic.as_deref() == Some(*name)).unwrap_or(topics.len());
+        if i < topics.len() || previews[i].len() < MEMORY_OTHER_PREVIEWS {
+            previews[i].push(note.preview_row());
+        }
+    }
+    let mut out = directory;
+    let heading = "\n### Sample previews (not full text)\n\n";
+    let mut samples = String::new();
+    let remaining = budget.saturating_sub(out.len() + heading.len());
+    for row_no in 0..previews.iter().map(Vec::len).max().unwrap_or(0) {
+        for rows in &previews {
+            if let Some(row) = rows.get(row_no) {
+                append_memory(&mut samples, row, remaining);
+            }
+        }
+    }
+    if !samples.is_empty() {
+        out.push_str(heading);
+        out.push_str(&samples);
+    }
+    out
 }
 
 /// The head's secrets that apply to a session with `labels`: (name,
@@ -10230,9 +10439,7 @@ fn claude_code_system_prompt(spec: &CreateSession, labels: &[String], tools: &[A
 /// task cards, decisions, and the memex brief.
 fn claude_code_guidance(spec: &CreateSession, labels: &[String], tools: &[Arc<dyn Tool>]) -> String {
     let mut out = CLAUDE_CODE_INTRO.to_owned();
-    if has_tool(tools, "remember") || has_tool(tools, "forget") {
-        out.push_str(&memory_section(spec, labels, tools));
-    }
+    out.push_str(&render_memory_section(spec, labels, tools, true));
     if has_tool(tools, "task_propose") && has_tool(tools, "task_withdraw") {
         let guidance = spec_prompt(spec, "session.task_cards", "");
         if !guidance.trim().is_empty() {
