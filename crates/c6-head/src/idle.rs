@@ -771,6 +771,10 @@ mod tests {
     }
 
     async fn checked(st: &HeadState, mock: &MockLlm, kinds: impl IntoIterator<Item = Kind>, verdict: &str, why: &str) -> (Idle, String) {
+        checked_reply(st, mock, kinds, json!({"verdict": verdict, "why": why, "left": ""})).await
+    }
+
+    async fn checked_reply(st: &HeadState, mock: &MockLlm, kinds: impl IntoIterator<Item = Kind>, reply: Value) -> (Idle, String) {
         let worker = c6_core::WorkerId::new();
         sqlx::query("UPDATE sessions SET worker_id = ?, connection_id = 'api' WHERE id = 'session'")
             .bind(worker.to_string())
@@ -783,7 +787,7 @@ mod tests {
             .map(|(i, kind)| SessionEvent { seq: i as u64 + 1, kind: Some(kind), ..Default::default() })
             .collect();
         assert!(st.store.ingest(worker, "session", &events).await.unwrap().is_some());
-        mock.push_about("Previous work left:", Reply::Text(json!({"verdict": verdict, "why": why, "left": ""}).to_string()));
+        mock.push_about("Previous work left:", Reply::Text(reply.to_string()));
         set(st, "session", true).await.unwrap();
         eventually_or(
             "the idle check to settle",
@@ -799,6 +803,78 @@ mod tests {
             || mock.log(),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn keep_going_retains_standing_directions_through_short_follow_ups() {
+        let (_dir, head, mock, _work) = crate::work::tests::routing_fixture().await;
+        let opening = "Fix the parser and publish a PR after review.";
+        let standing = "No PR until I've deployed and tested the fix locally.";
+        let mut events = vec![user(opening), start(), agent("I started on the parser."), end()];
+        for i in 0..22 {
+            events.extend([user(&format!("Progress update {i}")), start(), agent("I noted the update."), end()]);
+        }
+        for text in [standing, "Yes.", "Go ahead.", "It's ready.", "Thanks.", "I see it.", "The update is done."] {
+            events.extend([user(text), start(), agent("I noted the update."), end()]);
+        }
+        let (_, prompt) = checked(&head.state, &mock, events, "done", "The fixture is settled.").await;
+        assert!(prompt.contains(standing), "short follow-ups hid a standing instruction: {prompt}");
+        assert_eq!(prompt.matches(opening).count(), 1, "show the opening only once: {prompt}");
+        assert!(prompt.contains("9 earlier user messages not shown"), "report how much older context was omitted: {prompt}");
+        assert!(prompt.find("The update is done.").unwrap() < prompt.find(standing).unwrap(), "newest directions first: {prompt}");
+    }
+
+    async fn parser_reminder(reply: Value) -> String {
+        let (_dir, head, mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let (r, _) = checked_reply(
+            st,
+            &mock,
+            [
+                user("Fix the parser fixture."),
+                start(),
+                agent("The fix is ready for review."),
+                end(),
+                user("Go."),
+                start(),
+                agent("I haven't tested it."),
+                end(),
+            ],
+            reply,
+        )
+        .await;
+        assert_eq!(r.state, "continuing");
+        sqlx::query_scalar("SELECT text FROM commands WHERE session_id = 'session' AND id LIKE 'idle:%'")
+            .fetch_one(st.store.pool())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn keep_going_reminder_uses_the_objective_returned_by_the_check() {
+        let reminder = parser_reminder(json!({
+            "verdict": "continue", "why": "Verification remains", "left": "Run the fixture locally",
+            "objective": "Verify the parser locally before publication\nThis second line isn't part of the objective."
+        }))
+        .await;
+        assert!(
+            reminder.contains("Objective: Verify the parser locally before publication\n"),
+            "use the check's one-line objective: {reminder}"
+        );
+        assert!(!reminder.contains("This second line"), "only the first line belongs in the reminder: {reminder}");
+    }
+
+    #[tokio::test]
+    async fn keep_going_reminder_falls_back_to_the_opening_scope_and_latest_direction() {
+        let legacy = json!({"verdict": "continue", "why": "Verification remains", "left": "Run the fixture locally"});
+        let mut empty = legacy.clone();
+        empty["objective"] = json!("  \n  ");
+        for reply in [legacy, empty] {
+            let reminder = parser_reminder(reply).await;
+            let objective = reminder.lines().next().unwrap();
+            assert!(objective.contains("Fix the parser fixture."), "the fallback objective lost the opening scope: {reminder}");
+            assert!(objective.contains("Go."), "the fallback objective lost the latest user direction: {reminder}");
+        }
     }
 
     #[tokio::test]
