@@ -55,7 +55,10 @@ async fn memory_carries_across_sessions() {
 
     let wid = worker.identity.meta.worker_id.0;
     mock.push(Reply::ToolCalls(vec![
-        ("remember".into(), r#"{"text":"Acme's database listens on port 5433.","scope":"client:acme"}"#.into()),
+        (
+            "remember".into(),
+            r#"{"text":"Acme's database listens on port 5433.","scope":"client:acme","summary":"Acme DB: use 5433"}"#.into(),
+        ),
         ("forget".into(), format!(r#"{{"id":"{py_id}"}}"#)),
     ]));
     mock.push(Reply::Text("Noted.".into()));
@@ -79,6 +82,7 @@ async fn memory_carries_across_sessions() {
     .await;
     let new = notes.as_array().unwrap().iter().find(|n| n["text"].as_str().unwrap().contains("5433")).unwrap();
     assert_eq!(new["scope"], "client:acme");
+    assert_eq!(new["summary"], "Acme DB: use 5433");
     assert!(new["session_id"].is_string(), "remembers who wrote it");
 
     // The next session starts with it.
