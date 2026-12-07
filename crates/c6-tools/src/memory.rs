@@ -129,3 +129,67 @@ impl Tool for Forget {
         ToolOutput::ok(format!("Forgot note {id}."))
     }
 }
+
+/// Read live notes using the session-bound head connection, not the memory
+/// snapshot that was delivered with the system prompt.
+pub struct MemoryLookup {
+    claude: bool,
+    search: bool,
+}
+
+impl MemoryLookup {
+    pub fn open(claude: bool) -> Self {
+        Self { claude, search: false }
+    }
+
+    pub fn search(claude: bool) -> Self {
+        Self { claude, search: true }
+    }
+}
+
+#[async_trait]
+impl Tool for MemoryLookup {
+    fn spec(&self) -> ToolSpec {
+        let (name, description, parameters) = if self.search {
+            (
+                if self.claude { "MemorySearch" } else { "memory_search" },
+                "Searches live memory visible to this session, returning a page of note IDs and short previews. Omit query and topic \
+                 to browse all visible notes; pass the returned next_offset with the same filters for another page, or stop at null. \
+                 Pages reflect live edits and are not a snapshot.",
+                json!({"type":"object", "properties": {
+                    "query":{"type":"string", "description":"Words to match, case-insensitively; omit to browse"},
+                    "topic":{"type":"string", "description":"An exact, case-sensitive topic; omit for any topic"},
+                    "offset":{"type":"integer", "minimum":0, "description":"The preceding page's next_offset; omit for the first page"}
+                }, "additionalProperties":false}),
+            )
+        } else {
+            (
+                if self.claude { "MemoryOpen" } else { "memory_open" },
+                "Opens a live note visible to this session by its ID, from the Memory section or a memory search. If next_offset is not \
+                 null, pass it as offset with the same ID to read the rest of the text. Chunks reflect live edits and are not a snapshot.",
+                json!({"type":"object", "properties":{
+                    "id":{"type":"string"},
+                    "offset":{"type":"integer", "minimum":0, "description":"UTF-8 byte offset from the preceding chunk's next_offset; omit to start"}
+                }, "required":["id"], "additionalProperties":false}),
+            )
+        };
+        ToolSpec { name: name.into(), description: description.into(), parameters }
+    }
+
+    fn concurrency(&self) -> Concurrency {
+        Concurrency::Shared
+    }
+
+    async fn call(&self, ctx: &ToolCtx, input: Value) -> ToolOutput {
+        let Some(head) = ctx.session.head() else { return ToolOutput::err("carbon6's head is not reachable from here") };
+        // Never forward model-supplied routing or identity fields, including
+        // when a bridge or provider does not enforce additionalProperties.
+        let (method, keys): (_, &[&str]) =
+            if self.search { ("session.memory_search", &["query", "topic", "offset"]) } else { ("session.memory_open", &["id", "offset"]) };
+        let args = Value::Object(keys.iter().filter_map(|&key| input.get(key).map(|v| (key.to_owned(), v.clone()))).collect());
+        match head.call(method, args).await {
+            Ok(page) => ToolOutput::ok(page.to_string()),
+            Err(error) => ToolOutput::err(error),
+        }
+    }
+}

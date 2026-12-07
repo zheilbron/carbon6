@@ -50,7 +50,7 @@ pub use background::{
 pub use bash::Bash;
 pub use files::{Edit, Read, Write};
 pub use hooks::Hooks;
-pub use memory::{Forget, MemoryChange, MemorySink, Remember};
+pub use memory::{Forget, MemoryChange, MemoryLookup, MemorySink, Remember};
 pub use names::{is_mcp_tool_name, tool_allowed};
 pub use notify::{Notice, NoticeSink, Notify};
 pub use patch::ApplyPatch;

@@ -115,6 +115,82 @@ pub async fn session_scope(st: &HeadState, session: &crate::store::SessionRow) -
     Ok(crate::memex::scope_for(st, &session.realm, &session.all_labels()).await)
 }
 
+fn memory_not_found() -> anyhow::Error {
+    crate::not_found("memory note not found")
+}
+
+fn memory_excerpt(value: &str, bytes: usize) -> &str {
+    &value[..value.floor_char_boundary(bytes.min(value.len()))]
+}
+
+async fn memory_open(st: &HeadState, session: &str, params: &Value) -> anyhow::Result<Value> {
+    let id = params["id"].as_str().filter(|id| !id.is_empty()).ok_or_else(|| bad_request("id is required"))?;
+    let note = crate::memory::visible_for_session(st, session).await?.into_iter().find(|n| n.id == id).ok_or_else(memory_not_found)?;
+    // Check access before checking the offset against the text. A forged
+    // offset must not let a caller distinguish a hidden note from a missing one.
+    let invalid_offset = || bad_request("offset must be a UTF-8 byte boundary within the note; use the returned next_offset");
+    let offset = match &params["offset"] {
+        Value::Null => 0,
+        value => value.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(invalid_offset)?,
+    };
+    let remaining = note.text.get(offset..).ok_or_else(invalid_offset)?;
+    // Authored notes usually fit in full. Read even a very large legacy
+    // or substituted package body in bounded, resumable UTF-8 chunks.
+    let text = memory_excerpt(remaining, 8 * 1024);
+    let next_offset = (text.len() < remaining.len()).then_some(offset + text.len());
+    Ok(json!({
+        "id": note.id, "scope": memory_excerpt(&note.scope, 256), "topic": memory_excerpt(&note.topic, 256),
+        "summary": memory_excerpt(&note.summary, 600), "text": text, "next_offset": next_offset
+    }))
+}
+
+async fn memory_search(st: &HeadState, session: &str, params: Value) -> anyhow::Result<Value> {
+    #[derive(serde::Deserialize)]
+    struct Search {
+        query: Option<String>,
+        topic: Option<String>,
+        offset: Option<usize>,
+    }
+    const PAGE_SIZE: usize = 10;
+    let input: Search =
+        serde_json::from_value(params).map_err(|_| bad_request("query and topic must be strings and offset a non-negative integer"))?;
+    let query = input.query.unwrap_or_default();
+    if query.len() > 512 || input.topic.as_ref().is_some_and(|t| t.len() > 256) {
+        return Err(bad_request("query or topic is too long"));
+    }
+    let query = query.to_lowercase();
+    let words: Vec<_> = query.split_whitespace().collect();
+    let offset = input.offset.unwrap_or(0);
+
+    // The selector orders all eligible notes deterministically. Page after
+    // visibility and query filtering; never take the prompt snapshot's cap.
+    let notes = crate::memory::visible_for_session(st, session).await?;
+    let mut matching = notes
+        .into_iter()
+        .filter(|n| {
+            if input.topic.as_deref().is_some_and(|topic| n.topic != topic) {
+                return false;
+            }
+            if words.is_empty() {
+                return true;
+            }
+            let fields = [&n.text, &n.summary, &n.topic, &n.scope].map(|field| field.to_lowercase());
+            words.iter().all(|word| fields.iter().any(|field| field.contains(*word)))
+        })
+        .skip(offset);
+    let notes: Vec<_> = matching
+        .by_ref()
+        .take(PAGE_SIZE)
+        .map(|n| {
+            let preview = if n.summary.is_empty() { &n.text } else { &n.summary };
+            json!({"id":n.id, "scope":memory_excerpt(&n.scope, 256), "topic":memory_excerpt(&n.topic, 256),
+            "preview":memory_excerpt(preview, 240)})
+        })
+        .collect();
+    let next_offset = matching.next().and_then(|_| offset.checked_add(notes.len()));
+    Ok(json!({"notes":notes, "next_offset":next_offset}))
+}
+
 pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Value) -> anyhow::Result<Value> {
     let role = st.registry.get(from).map(|l| l.role).unwrap_or_default();
     if role == "memex" {
@@ -141,13 +217,29 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
     }
     // Action items and the API reference, for one of this worker's sessions.
     if let Some(what) = method.strip_prefix("session.") {
-        let session_id = params["session_id"].as_str().ok_or_else(|| bad_request("session_id is required"))?.to_owned();
-        let session = st.store.session(&session_id).await?.ok_or_else(|| bad_request("no such session"))?;
+        let memory_read = matches!(what, "memory_open" | "memory_search");
+        let session_id = params["session_id"]
+            .as_str()
+            .ok_or_else(|| if memory_read { memory_not_found() } else { bad_request("session_id is required") })?
+            .to_owned();
+        let session = st
+            .store
+            .session(&session_id)
+            .await?
+            .ok_or_else(|| if memory_read { memory_not_found() } else { bad_request("no such session") })?;
         if what == "recovery_status" {
             return crate::sessions::report_recovery(st, from, &session, &params).await;
         }
         if session.worker_id != from.to_string() {
-            return Err(bad_request("that session is not on this worker"));
+            return Err(if memory_read { memory_not_found() } else { bad_request("that session is not on this worker") });
+        }
+        // Memory uses the actual session, even for a delegated child. Its
+        // realm, application, and scope are resolved by the same head
+        // selector as the prompt, never from request fields.
+        match what {
+            "memory_open" => return memory_open(st, &session.id, &params).await,
+            "memory_search" => return memory_search(st, &session.id, params).await,
+            _ => {}
         }
         let private = session.incognito || session.parent_id.as_deref().is_some_and(|id| st.store.is_incognito(id));
         if private && !incognito_session_call(what, &params) {

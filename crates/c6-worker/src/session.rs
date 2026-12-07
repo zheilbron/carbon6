@@ -10075,6 +10075,8 @@ fn builtin_tools(
     tools.push(Arc::new(c6_tools::Publish::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::Remember::new(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::Forget::new(profile == ToolProfile::Claude)));
+    tools.push(Arc::new(c6_tools::MemoryLookup::open(profile == ToolProfile::Claude)));
+    tools.push(Arc::new(c6_tools::MemoryLookup::search(profile == ToolProfile::Claude)));
     tools.push(Arc::new(c6_tools::Notify::new(profile == ToolProfile::Claude)));
     // Questions for the user, for later (never stop to ask).
     tools.push(Arc::new(c6_tools::knowledge::TodoAdd::new(profile == ToolProfile::Claude)));
@@ -10916,7 +10918,13 @@ impl c6_tools::HeadCaller for SessionHead {
         // on whose behalf realm-wide helpers normally act.
         let caller = if matches!(
             method,
-            "session.batches" | "session.template_start" | "session.decision" | "session.decision_withdraw" | "session.updates"
+            "session.batches"
+                | "session.template_start"
+                | "session.decision"
+                | "session.decision_withdraw"
+                | "session.memory_open"
+                | "session.memory_search"
+                | "session.updates"
         ) {
             &self.session_id
         } else {
