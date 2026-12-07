@@ -6220,7 +6220,13 @@ impl Actor {
                         };
                         let released = result.is_ok();
                         let _ = reply.send(result.map_err(|e| format!("{e:#}")));
-                        if released { return; }
+                        if released {
+                            // Ownership was relinquished, not lost to a journal
+                            // failure. A caller retaining a sender must not keep
+                            // the supervisor alive or reopen the frozen actor.
+                            *recoverable = false;
+                            return;
+                        }
                     }
                 },
                 _ = tokio::time::sleep_until(dormant_retry.unwrap_or_else(tokio::time::Instant::now)), if dormant_retry.is_some() => {}
