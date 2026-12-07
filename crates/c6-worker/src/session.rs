@@ -11889,7 +11889,9 @@ mod spec_generation_tests {
             }
         }));
         f.manager.freeze_for_move("fenced", 0, "move-fenced").await.unwrap();
-        c6_testkit::within("the released actor to stop", actor.closed()).await;
+        // Keep a sender alive to prove that stopping does not depend on all
+        // callers dropping their handles. Do not await a frozen watchdog.
+        assert!(actor.is_closed(), "successful freeze must stop the actor, not start journal recovery");
         drop(clock);
         tokio::time::advance(Duration::from_secs(6)).await;
         while let Some(msg) = f.head.try_next() {
