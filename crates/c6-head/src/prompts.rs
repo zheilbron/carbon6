@@ -466,7 +466,8 @@ pub const DEFAULTS: &[Prompt] = &[
                   If scope or ownership is unclear, say what is unclear and use needs_you rather than guessing or repeating work. \
                   Use continue only for concrete work still assigned to this session; do not infer permission to publish from a stale objective. \
                   Describe the same work left in the same words so repeated checks can detect no progress. Return only JSON: \
-                  {\"verdict\":\"done|wait|needs_you|continue\",\"why\":\"brief evidence or blocker\",\"left\":\"specific work left for this session, or empty\",\n                  \"objective\":\"optional one-line summary of the current goal, not the latest status or go-ahead\"}.\n\n\
+                  {\"verdict\":\"done|wait|needs_you|continue\",\"why\":\"brief evidence or blocker\",\"left\":\"specific work left for this session, or empty\",\
+                  \"objective\":\"optional one-line summary of the current goal, not the latest status or go-ahead\"}.\n\n\
                   Objective context:\n{{objective}}\nPrevious work left: {{previous}}\n\nTurn:\n{{turn}}",
     },
     Prompt {

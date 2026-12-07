@@ -262,8 +262,10 @@ async fn create_linked_with_origin(
     // No folder: the worker gives the session a scratch workspace.
     if req.cwd.trim().is_empty() && req.worktree && req.ssh.is_none() {
         if task_card {
-            return Err(bad_request(format!("A Git worktree needs a repository folder. Use {} on the task card.",
-                api::TASK_START_WITHOUT_WORKTREE)));
+            return Err(bad_request(format!(
+                "A Git worktree needs a repository folder. Use {} on the task card.",
+                api::TASK_START_WITHOUT_WORKTREE
+            )));
         }
         return Err(bad_request("a git worktree needs a folder"));
     }
@@ -2917,13 +2919,7 @@ pub(crate) async fn placements(st: &HeadState, session_id: &str) -> anyhow::Resu
             _ => None,
         })
         .unwrap_or(session.worker_id);
-    Ok(events
-        .into_iter()
-        .filter_map(|event| Placement::from_event(event, &mut worker))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect())
+    Ok(events.into_iter().filter_map(|event| Placement::from_event(event, &mut worker)).collect::<Vec<_>>().into_iter().rev().collect())
 }
 
 /// Queues a user-authorized same-worker change. `session` must already have

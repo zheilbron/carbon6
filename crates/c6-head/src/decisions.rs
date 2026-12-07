@@ -2187,7 +2187,9 @@ pub async fn task_batch(st: &HeadState, ids: &[i64], how: &str, caller: &Caller,
             for d in &cards[1..] {
                 let (other, wants_worktree) = TaskPlace::for_card(st, d).await?;
                 if other != place || d.realm != cards[0].realm {
-                    return Err(bad_request("these task cards would run in different places: start together only those in the same folder"));
+                    return Err(bad_request(
+                        "these task cards would run in different places: start together only those in the same folder",
+                    ));
                 }
                 worktree |= wants_worktree;
             }

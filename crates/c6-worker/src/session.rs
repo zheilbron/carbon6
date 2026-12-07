@@ -11581,7 +11581,8 @@ mod claude_trim_tests {
         use session_event::Kind;
 
         let mut observation = CacheObservation::default();
-        let attempt = c6_proto::Notice { title: "Idle compaction attempted".into(), message: "1000".into(), quiet: true, ..Default::default() };
+        let attempt =
+            c6_proto::Notice { title: "Idle compaction attempted".into(), message: "1000".into(), quiet: true, ..Default::default() };
         let skipped = c6_proto::Notice { title: "Idle compaction kept the original context".into(), quiet: true, ..Default::default() };
         let usage = Kind::Usage(c6_proto::Usage { input_tokens: 80_000, output_tokens: 1_000, ..Default::default() });
         let began = Kind::TurnStarted(TurnStarted { turn: 2, ..Default::default() });

@@ -1475,8 +1475,13 @@ async fn task_card_defaults_to_worktree_after_scratch_move() {
     let proposer = env.start(&env.source, None, prompt).await;
     env.ended(&proposer.id, 1).await;
     let before = env.placements(&proposer.id).await;
-    let command = env.request_move(&proposer.id, json!({"kind": "target", "expected_place_seq": before[0]["seq"],
-        "worker": env.source.id, "cwd": repo, "worktree": {"branch": "proposer-worktree"}})).await;
+    let command = env
+        .request_move(
+            &proposer.id,
+            json!({"kind": "target", "expected_place_seq": before[0]["seq"],
+        "worker": env.source.id, "cwd": repo, "worktree": {"branch": "proposer-worktree"}}),
+        )
+        .await;
     let cwd = eventually("the same-worker move to commit", async || {
         env.events(&proposer.id).await.into_iter().find_map(|event| match event.kind {
             EventKind::PlaceChanged { command_id, to, .. } if command_id == command => Some(to.cwd),
@@ -1499,8 +1504,14 @@ async fn task_card_proposed_before_move_starts_on_new_worker_in_new_repository()
     env.ended(&proposer.id, 1).await;
     let card = propose_placement_card(&env, &proposer.id, Some(true)).await;
     let before = env.placements(&proposer.id).await;
-    let (moved, _) = env.moved(&proposer.id, json!({"kind": "target", "expected_place_seq": before[0]["seq"],
-        "worker": env.target.id, "cwd": repo}), &env.target).await;
+    let (moved, _) = env
+        .moved(
+            &proposer.id,
+            json!({"kind": "target", "expected_place_seq": before[0]["seq"],
+        "worker": env.target.id, "cwd": repo}),
+            &env.target,
+        )
+        .await;
     assert_eq!(Path::new(&moved.cwd), repo);
     assert_isolated_card_start(&env, &card, &env.target, &repo, &repo).await;
 }
@@ -1511,8 +1522,13 @@ async fn task_card_from_unmoved_worktree_creates_a_separate_worktree() {
     let (_, repo, _) = repositories(&env);
     let prompt = "Start directly in an isolated repository worktree";
     env.mock.push_about(prompt, Reply::Text("Ready to suggest a task.".into()));
-    let (status, text) = env.post("sessions", json!({"worker_id": env.source.id, "cwd": repo, "connection_id": env.connection,
-        "model": "m", "prompt": prompt, "worktree": true})).await;
+    let (status, text) = env
+        .post(
+            "sessions",
+            json!({"worker_id": env.source.id, "cwd": repo, "connection_id": env.connection,
+        "model": "m", "prompt": prompt, "worktree": true}),
+        )
+        .await;
     assert!(status.is_success(), "create worktree proposer: {status}: {text}");
     let proposer: Session = serde_json::from_str(&text).unwrap();
     env.ended(&proposer.id, 1).await;
