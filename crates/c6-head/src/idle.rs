@@ -582,6 +582,215 @@ pub(crate) async fn metrics(st: &HeadState, session: Option<&str>) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use c6_proto::{AssistantMessage, ContentBlock, ToolResult, ToolUse, TurnEnded, TurnStarted, UserMessage, content_block::Block};
+    use c6_testkit::{MockLlm, Reply, eventually_or};
+
+    fn user(text: &str) -> Kind {
+        Kind::User(UserMessage { text: text.into(), human_origin: true, origin_recorded: true, ..Default::default() })
+    }
+
+    fn agent(text: &str) -> Kind {
+        Kind::Assistant(AssistantMessage { blocks: vec![ContentBlock { block: Some(Block::Text(text.into())) }], ..Default::default() })
+    }
+
+    fn start() -> Kind {
+        Kind::TurnStarted(TurnStarted::default())
+    }
+
+    fn end() -> Kind {
+        Kind::TurnEnded(TurnEnded { reason: TurnEndReason::Completed as i32, ..Default::default() })
+    }
+
+    fn send(tool: &str, call: &str, message: &str, error: bool) -> [Kind; 2] {
+        [
+            Kind::Assistant(AssistantMessage {
+                blocks: vec![ContentBlock {
+                    block: Some(Block::ToolUse(ToolUse {
+                        id: call.into(),
+                        name: tool.into(),
+                        input_json: json!({"to": "successor", "message": message}).to_string(),
+                    })),
+                }],
+                ..Default::default()
+            }),
+            Kind::ToolResult(ToolResult {
+                call_id: call.into(),
+                tool: tool.into(),
+                output: "Message receipt".into(),
+                is_error: error,
+                ..Default::default()
+            }),
+        ]
+    }
+
+    async fn checked(st: &HeadState, mock: &MockLlm, kinds: impl IntoIterator<Item = Kind>, verdict: &str, why: &str) -> (Idle, String) {
+        let worker = c6_core::WorkerId::new();
+        sqlx::query("UPDATE sessions SET worker_id = ?, connection_id = 'api' WHERE id = 'session'")
+            .bind(worker.to_string())
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        let events: Vec<_> = kinds
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| SessionEvent { seq: i as u64 + 1, kind: Some(kind), ..Default::default() })
+            .collect();
+        assert!(st.store.ingest(worker, "session", &events).await.unwrap().is_some());
+        mock.push_about("Previous work left:", Reply::Text(json!({"verdict": verdict, "why": why, "left": ""}).to_string()));
+        set(st, "session", true).await.unwrap();
+        eventually_or(
+            "the idle check to settle",
+            async || {
+                let r = row(st, "session").await.unwrap()?;
+                let prompt = mock
+                    .requests()
+                    .into_iter()
+                    .map(|request| request["messages"].to_string())
+                    .find(|prompt| prompt.contains("Previous work left:"))?;
+                (r.checked_seq == events.len() as i64 && r.state != "checking").then_some((r, prompt))
+            },
+            || mock.log(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn keep_going_checks_the_current_scope_and_attached_evidence_after_handoff() {
+        let (_dir, head, mock, work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let realm = crate::realms::HOME;
+        sqlx::query("UPDATE records SET fields = json_set(fields, '$.done_when', 'Publish the parser PR.') WHERE id = ?")
+            .bind(&work)
+            .execute(st.store.pool())
+            .await
+            .unwrap();
+        let (doc, _) =
+            crate::docs::create(st, realm, &api::docs::DocNew { title: "Parser rollout design".into(), ..Default::default() }, "you")
+                .await
+                .unwrap();
+        let decision = crate::decisions::open(
+            st,
+            &api::DecisionIn { kind: "question".into(), title: "How should we review the rollout?".into(), ..Default::default() },
+            realm,
+            "",
+        )
+        .await
+        .unwrap();
+        crate::decisions::answer(
+            st,
+            decision.id,
+            &api::DecisionAnswer { note: "Review in a local checkout.".into(), ..Default::default() },
+            "carbon6",
+        )
+        .await
+        .unwrap();
+        for reference in [format!("doc:{}", doc.summary.id), format!("decision:{}", decision.id)] {
+            crate::work::attach_by(st, &work, &api::work::WorkRef { reference, ..Default::default() }, "you").await.unwrap();
+        }
+
+        let direction = "Include the lexer, review locally, and hand everything off to the successor. Do not publish.";
+        let sent = "I handed you the parser and lexer changes and attached the rollout design.";
+        let mut events = vec![user("Publish just the parser PR."), start(), agent("The parser is fixed."), end(), user(direction), start()];
+        events.extend(send("MessageSession", "handoff", sent, false));
+        events.extend([agent("The handoff is complete."), end()]);
+        let (r, prompt) = checked(st, &mock, events, "done", "The successor owns the work.").await;
+        assert!(prompt.contains(direction), "the check missed the user's revised scope: {prompt}");
+        assert!(prompt.contains("Parser rollout design"), "the check missed the attached design: {prompt}");
+        assert!(prompt.contains("Review in a local checkout."), "the check missed the attached decision's answer: {prompt}");
+        assert!(prompt.contains("Work item's done when (background)"), "the old done-when was not demoted to context: {prompt}");
+        assert!(prompt.contains(sent), "the check missed the handoff message: {prompt}");
+        assert_eq!(r.state, "done");
+        assert_eq!(r.turns, 0, "a completed handoff must not start a turn");
+    }
+
+    #[tokio::test]
+    async fn keep_going_checks_session_messages_beyond_the_latest_turn() {
+        let (_dir, head, mock, _work) = crate::work::tests::routing_fixture().await;
+        let request = "Please send me the handoff inventory.";
+        let reply = "Handoff inventory: the lexer fixture is ready.";
+        let mut events = vec![user("Take over and ask for a handoff."), start()];
+        events.extend(send("message_session", "request", request, false));
+        events.extend(send("message_session", "failed", "This failed attempt is not a sent message.", true));
+        events.extend([
+            agent("The handoff request is out."),
+            end(),
+            Kind::User(UserMessage {
+                text: reply.into(),
+                from_session_id: "previous-owner".into(),
+                from_title: "Previous owner".into(),
+                ..Default::default()
+            }),
+            start(),
+            agent("I received the inventory."),
+            end(),
+            user("Only check the lexer fixture now."),
+            start(),
+            agent("The lexer fixture is checked."),
+            end(),
+        ]);
+        let (_, prompt) = checked(&head.state, &mock, events, "done", "Checked the lexer fixture.").await;
+        assert!(prompt.contains(request), "the check missed the request already sent in an earlier turn: {prompt}");
+        assert!(prompt.contains(reply), "the check missed the reply already received in an earlier turn: {prompt}");
+        assert!(!prompt.contains("This failed attempt"), "failed calls are not evidence of a send: {prompt}");
+        assert!(
+            prompt.contains("Latest user direction: Only check the lexer fixture now."),
+            "the first instruction still claims precedence: {prompt}"
+        );
+    }
+
+    #[tokio::test]
+    async fn keep_going_honors_a_turn_that_is_already_waiting_for_the_user() {
+        let (_dir, head, mock, _work) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let why = "Waiting for the user to confirm the local checkout is ready.";
+        let (r, _) = checked(
+            st,
+            &mock,
+            [
+                user("Set up the test fixture."),
+                start(),
+                agent("The fixture is prepared."),
+                end(),
+                user("I'll prepare the checkout; wait until I say go."),
+                start(),
+                agent("Please say go when the checkout is ready."),
+                end(),
+            ],
+            "wait",
+            why,
+        )
+        .await;
+        assert_eq!(r.state, "waiting_person", "an intentional wait should not be treated as a failure or enqueue a reminder");
+        assert_eq!(r.why, why);
+        assert_eq!(r.turns, 0);
+        sweep_at(st, now_ms()).await.unwrap();
+        assert_eq!(row(st, "session").await.unwrap().unwrap().state, "waiting_person");
+        let pending: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM commands WHERE session_id = 'session'").fetch_one(st.store.pool()).await.unwrap();
+        assert_eq!(pending, 0);
+
+        let session = st.store.session("session").await.unwrap().unwrap();
+        let text = "Go ahead; the checkout is ready.";
+        let id = "user-go";
+        enqueue_user(
+            st,
+            &NewCommand {
+                id,
+                session_id: &session.id,
+                worker_id: session.worker_id.parse().unwrap(),
+                data: crate::sessions::input_command(
+                    id,
+                    &session.id,
+                    UserInput { text: text.into(), human_origin: true, ..Default::default() },
+                ),
+                text: Some(text),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(row(st, "session").await.unwrap().unwrap().state, "ready");
+        assert_eq!(metrics(st, Some("session")).await.unwrap()[0]["misses"], 0, "the requested go-ahead is not a nudge");
+    }
 
     #[tokio::test]
     async fn blocker_walk_uses_parent_index() {
