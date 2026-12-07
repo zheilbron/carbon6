@@ -293,13 +293,17 @@ async fn idle_compaction_uses_the_warm_model_at_the_boundary_and_only_once() {
             events.iter().filter(|e| matches!(&e.kind, Some(session_event::Kind::TurnEnded(_)))).count() == turn + 1
         })
         .await;
+        // Arm each key before replacing it, so the final lookup belongs to
+        // the final foreground turn rather than one of its predecessors.
+        f.armed(turn + 1).await;
     }
-    f.armed(1).await;
     tokio::time::advance(INTERVAL - Duration::from_secs(1)).await;
     f.settle().await;
     assert_eq!(f.mock.requests().len(), 4, "not before the warm boundary");
     f.mock.push(Reply::Text("Plan: finished; waiting for instructions. No files changed. Error E123.".into()));
-    tokio::time::advance(Duration::from_secs(1)).await;
+    // Tokio rounds a sleep's deadline up to the next driver millisecond.
+    // The pause guard prevents auto-advance through that fractional tick.
+    tokio::time::advance(Duration::from_millis(1_001)).await;
     f.wait("idle compaction", |events| {
         events.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::Notice(n)) if n.title == "Compacted while idle"))
     })
@@ -307,7 +311,7 @@ async fn idle_compaction_uses_the_warm_model_at_the_boundary_and_only_once() {
     let events = f.events().await;
     assert!(events.iter().any(|e| matches!(&e.kind, Some(session_event::Kind::Compaction(_)))));
     assert_eq!(warm_count(&events), 0, "a summary is not a keep-warm ping");
-    assert_eq!(f.mock.requests()[0]["model"], f.mock.requests()[1]["model"]);
+    assert_eq!(f.mock.requests()[3]["model"], f.mock.requests()[4]["model"]);
     tokio::time::advance(2 * INTERVAL).await;
     f.settle().await;
     assert_eq!(f.mock.requests().len(), 5, "a summary cannot schedule another summary of itself");
