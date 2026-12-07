@@ -507,7 +507,18 @@ async fn sync(worker: &Worker, source: &'static str, path: &Path, home: &Path) -
     if s.id.is_empty() || s.events.len() < 3 {
         return Ok(0);
     }
-    let st = worker.link.call("imports.status", json!({"source": source, "id": s.id})).await?;
+    // Claude Code forks start with copied rows that still name the original
+    // session. The fork's filename names the session Claude Code resumes.
+    let id = if source == "claude_code" {
+        path.file_stem()
+            .and_then(|stem| stem.to_str())
+            // The head accepts session IDs up to 100 bytes.
+            .filter(|stem| !stem.trim().is_empty() && stem.len() <= 100)
+            .unwrap_or(s.id.as_str())
+    } else {
+        s.id.as_str()
+    };
+    let st = worker.link.call("imports.status", json!({"source": source, "id": id})).await?;
     // Continued in carbon6 since: carbon6's now.
     if st["taken"] == true {
         return Ok(0);
@@ -522,7 +533,7 @@ async fn sync(worker: &Worker, source: &'static str, path: &Path, home: &Path) -
     let mut n = 0;
     for chunk in s.events[known..].chunks(CHUNK) {
         let events: Vec<String> = chunk.iter().map(|e| b64.encode(e.encode_to_vec())).collect();
-        worker.link.call("imports.append", json!({"source": source, "id": s.id, "meta": meta, "events": events})).await?;
+        worker.link.call("imports.append", json!({"source": source, "id": id, "meta": meta, "events": events})).await?;
         n += chunk.len();
     }
     Ok(n)

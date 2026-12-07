@@ -25,6 +25,8 @@ Sessions you had in Claude Code or Codex come into carbon6 as sessions:
   The worker sends only the events the head doesn't have yet.
 - **The head** creates the session the first time:
   - Its id is the tool's own (a Claude Code session's id is what Claude Code resumes by).
+    Claude Code imports use the `.jsonl` filename stem as the id: a fork's copied rows can still name the original session.
+    If the stem is unusable, the worker falls back to the embedded `sessionId`. Codex imports still use the id in the transcript metadata.
   - It belongs to the worker that read it, in the realm its folder maps to.
   - It has no connection until you continue it.
 
@@ -45,4 +47,5 @@ The head takes imports only from the workers listed, and only into realms the wo
 ## 4. Not done
 
 - Claude Code's subagents' side chains (`isSidechain`) are left out, as are attachments' bytes (images pasted into Claude Code).
+- Claude Code imports that were already conflated with their forks are not repaired retroactively.
 - Codex's encrypted reasoning is kept only as its summary.
