@@ -10658,6 +10658,11 @@ impl CacheObservation {
             Some(session_event::Kind::Notice(notice)) if notice.quiet && notice.title == "Cache maintenance failed" => {
                 self.wait_started_ms = None;
             }
+            Some(session_event::Kind::Notice(notice)) if notice.quiet && notice.title == c6_agent::IDLE_COMPACT_NO_SAVINGS_TITLE => {
+                // The summary's usage changed the cache key, but there was
+                // no new work. Keep its clock and fence the refreshed key too.
+                self.last_attempt_call_ms = self.usage.as_ref().map(|(ts_ms, _)| *ts_ms);
+            }
             Some(session_event::Kind::Notice(notice)) if notice.quiet && notice.title == "Compacted while idle" => {
                 *self = Self::default();
             }

@@ -17,8 +17,8 @@ pub use history::{
 };
 pub use prompt::build_system_prompt;
 pub use turn::{
-    COMPACT_AT, COMPACT_AT_LARGE, COMPACT_PROMPT, COMPACT_WHY, COMPACT_WHY_ASKED, CompactPrompts, Conversation, IDLE_COMPACT_PROMPT,
-    LARGE_WINDOW, TurnConfig, compact_share, compact_turn, idle_compact_turn, run_turn,
+    COMPACT_AT, COMPACT_AT_LARGE, COMPACT_PROMPT, COMPACT_WHY, COMPACT_WHY_ASKED, CompactPrompts, Conversation,
+    IDLE_COMPACT_NO_SAVINGS_TITLE, IDLE_COMPACT_PROMPT, LARGE_WINDOW, TurnConfig, compact_share, compact_turn, idle_compact_turn, run_turn,
 };
 
 pub const PROJECT_CONTRACT_REMINDER: &str =

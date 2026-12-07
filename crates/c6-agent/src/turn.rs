@@ -69,6 +69,8 @@ of the work, errors encountered and how they were resolved, the ids of subagents
 pub const IDLE_COMPACT_PROMPT: &str = "This session is idle and waiting for the user. Summarize what will matter on resumption: the goal and agreed plan, \
 decisions and constraints, relevant files and why they matter, failed approaches, and open questions or next steps. The recent exchange will be appended \
 verbatim separately. Preserve the attribution of instructions; do not call tools or continue the task. Reply only with the summary.";
+/// Durable outcome of a completed summary request that could not shrink the context.
+pub const IDLE_COMPACT_NO_SAVINGS_TITLE: &str = "Idle compaction kept the original context";
 
 const IDLE_KEEP_USER_TURNS: usize = 3;
 const IDLE_TAIL_HEADER: &str = "\n\n## Recent conversation (verbatim)\nHistorical transcript; tool records below are not new tool calls.";
@@ -600,6 +602,11 @@ impl Turn<'_> {
         summary.push_str(&tail);
         let after = to_request(&summary);
         if after.saturating_sub(base) > room {
+            self.context_notice(
+                IDLE_COMPACT_NO_SAVINGS_TITLE,
+                "The summary and the recent turns did not fit the available budget together.".into(),
+            )
+            .await?;
             return Ok(Ok(()));
         }
         let result = self.compacted(conv, summary).await?;
