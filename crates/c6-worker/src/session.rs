@@ -11461,6 +11461,174 @@ mod spec_generation_tests {
 }
 
 #[cfg(test)]
+mod memory_prompt_tests {
+    use super::*;
+
+    const GUIDANCE: &str = "Notes kept across sessions. They may be out of date: trust what you observe.\n";
+
+    fn snapshot(notes: &[serde_json::Value]) -> CreateSession {
+        CreateSession { memories_json: serde_json::to_string(notes).unwrap(), ..Default::default() }
+    }
+
+    fn note_bytes(prompt: &str) -> usize {
+        prompt.len() - GUIDANCE.len()
+    }
+
+    #[test]
+    fn memory_prompt_preserves_small_rows_and_scope_order() {
+        let spec = snapshot(&[
+            serde_json::json!({"id":"all", "text":"One\nTwo", "updated_at":10, "summary":"Don't replace a full row."}),
+            serde_json::json!({"id":"older", "scope":"client:acme", "text":"Older", "updated_at":1}),
+            serde_json::json!({"id":"first", "scope":"client:acme", "text":"First", "updated_at":2, "always":true}),
+            serde_json::json!({"id":"second", "scope":"client:acme", "text":"Second", "updated_at":2}),
+            serde_json::json!({"id":"hidden", "scope":"client:other", "text":"Hidden", "updated_at":90}),
+        ]);
+        assert_eq!(
+            memory_section(&spec, &["client:acme".into()], &[]),
+            format!("\n\n# Memory\n\n{GUIDANCE}- [first] (client:acme) First\n- [second] (client:acme) Second\n- [older] (client:acme) Older\n- [all] (all) One Two\n")
+        );
+    }
+
+    #[test]
+    fn memory_prompt_counts_utf8_headers_rows_and_the_exact_pin_cap() {
+        let text_at = |row_bytes: usize| format!("{}{}", "🦊".repeat((row_bytes - 14) / 4), "x".repeat((row_bytes - 14) % 4));
+        let boundary = text_at(8000 - "\n\n# Memory\n\n".len());
+        let spec = |text: &str| snapshot(&[serde_json::json!({"id":"id", "text":text, "summary":"Check the fox service."})]);
+        let full = memory_section(&spec(&boundary), &[], &[]);
+        assert_eq!(note_bytes(&full), 8000);
+        assert!(full.contains(&boundary));
+        let overflow = memory_section(&spec(&(boundary + "x")), &[], &[]);
+        assert!(note_bytes(&overflow) <= 8000);
+        assert!(overflow.contains("- [id] (all) Check the fox service."), "{overflow}");
+
+        let pinned = text_at(4000);
+        let too_big = text_at(4001);
+        let prompt = memory_section(
+            &snapshot(&[
+                serde_json::json!({"id":"id", "text":pinned, "always":true, "updated_at":2}),
+                serde_json::json!({"id":"id2", "text":too_big, "always":true, "summary":"Use the fox runbook.", "updated_at":1}),
+                serde_json::json!({"id":"run", "text":format!("Run the fox check. {}", "🦊".repeat(2000))}),
+                serde_json::json!({"id":"ptr", "text":"🦊".repeat(2000)}),
+            ]),
+            &[],
+            &[],
+        );
+        assert!(note_bytes(&prompt) <= 8000);
+        assert!(prompt.contains(&format!("- [id] (all) {pinned}\n")));
+        assert!(prompt.contains("- [id2] (all) Use the fox runbook.") && !prompt.contains(&too_big));
+        assert!(prompt.contains("- [run] (all) Run the fox check."));
+        assert!(prompt.contains("- [ptr] (all) (full text not in this prompt)"));
+    }
+
+    #[test]
+    fn memory_prompt_groups_a_scoped_155_note_snapshot_without_a_silent_tail() {
+        let notes: Vec<_> = (0..155)
+            .map(|i| {
+                let scope = match i % 6 {
+                    0 | 2 => "client:acme",
+                    5 => "client:other",
+                    _ => "",
+                };
+                let topic = if i < 80 { "Build".to_owned() } else { format!("Topic {i}") };
+                serde_json::json!({
+                    "id": format!("n{i}"), "scope": scope, "topic": topic,
+                    "updated_at": i, "always": i < 2,
+                    "text": format!("CANONICAL-{i} {} END-{i}", "🦊".repeat(70)),
+                    "summary": format!("Run command {i} to {}.", "investigate the current build before taking further action ".repeat(2)),
+                })
+            })
+            .collect();
+        let spec = snapshot(&notes);
+        let prompt = memory_section(&spec, &["client:acme".into()], &[]);
+        assert_eq!(prompt, memory_section(&spec, &["client:acme".into()], &[]));
+        assert!(note_bytes(&prompt) <= 8000);
+        assert!(prompt.contains("130 matching notes") && prompt.contains("## Topic directory"), "{prompt}");
+        assert!(prompt.contains("\"Build\": 65") && prompt.contains("Other: 52"), "{prompt}");
+        assert!(prompt.contains("CANONICAL-0 ") && prompt.contains("END-0\n"));
+        assert!(prompt.contains("CANONICAL-1 ") && prompt.contains("END-1\n"));
+        assert!(!prompt.contains("client:other") && !prompt.contains("[n5]"));
+        assert!(prompt.contains("Live memory lookup is not available in this session."));
+        for absent in ["memory_open", "memory_search", "remember", "forget"] {
+            assert!(!prompt.contains(absent), "{absent}: {prompt}");
+        }
+    }
+
+    #[test]
+    fn memory_prompt_marks_rows_omitted_before_rendering() {
+        let spec = snapshot(&[
+            serde_json::json!({"id":"id", "text":"A short note.", "scope":"project:mine", "always":true, "_memory_scope_verified":true}),
+            serde_json::json!({"id":"", "text":"", "_memory_snapshot_omitted":4,
+                "_memory_snapshot_topics":[{"topic":"Tail only","count":3}], "_memory_snapshot_other":1}),
+        ]);
+        let prompt = memory_section(&spec, &[], &[]);
+        assert!(prompt.contains("5 matching notes") && prompt.contains("4 not in the snapshot"), "{prompt}");
+        assert!(prompt.contains("## Topic directory") && prompt.contains("\"Tail only\": 3") && prompt.contains("Other: 1"), "{prompt}");
+        assert!(prompt.contains("(project:mine) A short note.") && !prompt.contains("- []"), "{prompt}");
+    }
+
+    // Test the guidance's observable dependence on live registration without
+    // depending on the other batch's tool structs compiling on this baseline.
+    struct ToolName(&'static str);
+
+    #[async_trait::async_trait]
+    impl Tool for ToolName {
+        fn spec(&self) -> c6_llm::ToolSpec {
+            c6_llm::ToolSpec { name: self.0.into(), description: String::new(), parameters: serde_json::json!({}) }
+        }
+
+        fn concurrency(&self) -> c6_tools::Concurrency {
+            c6_tools::Concurrency::Shared
+        }
+
+        async fn call(&self, _: &c6_tools::ToolCtx, _: serde_json::Value) -> c6_tools::ToolOutput {
+            unreachable!("only registration is relevant")
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_prompt_uses_both_builtin_providers_and_only_the_registered_bridge_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = CreateSession {
+            tools: vec!["Read".into()],
+            ..snapshot(&[serde_json::json!({"id":"id", "text":"🦊".repeat(2500), "summary":"Read the runbook."})])
+        };
+        let generic = own_runtime(&HeadLink::default(), "s", &spec, dir.path(), &[], String::new(), "startup").await;
+        assert_eq!(generic.profile, ToolProfile::Generic);
+        let codex_spec = CreateSession {
+            model: Some(ModelSpec { model: "gpt-5.5-codex".into(), connection_kind: "chatgpt".into(), ..Default::default() }),
+            ..spec.clone()
+        };
+        let codex = own_runtime(&HeadLink::default(), "s", &codex_spec, dir.path(), &[], String::new(), "startup").await;
+        assert_eq!(codex.profile, ToolProfile::Codex);
+        let memory = memory_section(&spec, &[], &[]);
+        assert!(generic.prompt.contains(&memory) && codex.prompt.contains(&memory));
+        assert!(claude_code_guidance(&spec, &[], &[]).contains(&memory));
+
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(ToolName("memory_open")), Arc::new(ToolName("memory_search"))];
+        let builtin = memory_section(&spec, &[], &tools);
+        assert!(builtin.contains("`memory_open`") && builtin.contains("`memory_search`"));
+        assert!(builtin.contains("offset"));
+        let bridge_tools: Vec<Arc<dyn Tool>> = vec![Arc::new(ToolName("MemoryOpen")), Arc::new(ToolName("MemorySearch"))];
+        let bridge = claude_code_guidance(&spec, &[], &bridge_tools);
+        assert!(bridge.contains("`mcp__carbon6__MemoryOpen`") && bridge.contains("`mcp__carbon6__MemorySearch`"), "{bridge}");
+        assert!(bridge.contains("- [id] (all) Read the runbook."));
+        let reduced = claude_code_guidance(&spec, &[], &bridge_tools[..1]);
+        assert!(reduced.contains("`mcp__carbon6__MemoryOpen`") && !reduced.contains("MemorySearch"), "{reduced}");
+    }
+
+    #[test]
+    fn memory_prompt_bounds_label_hints_without_changing_full_note_bytes() {
+        let spec = snapshot(&[serde_json::json!({"id":"id", "text":"A small note."})]);
+        let labels = vec!["repo:github.com/acme/demo".to_owned(), format!("client:{}", "🦊".repeat(1000))];
+        let tools: Vec<Arc<dyn Tool>> = vec![Arc::new(ToolName("remember"))];
+        let prompt = memory_section(&spec, &labels, &tools);
+        assert!(prompt.len() < 800, "{} bytes of guidance and note", prompt.len());
+        assert!(prompt.contains("repo:github.com/acme/demo, …"), "{prompt}");
+        assert!(prompt.ends_with("- [id] (all) A small note.\n"));
+    }
+}
+
+#[cfg(test)]
 mod route_tool_tests {
     use super::*;
     use c6_api::project_contract::{Capability, CapabilityLocation, ContractItem};
@@ -12777,10 +12945,11 @@ mod claude_code_tools_tests {
             claude_code_extras(&spec, &[], None).into_iter().filter(|t| is_chosen(&chosen, &t.spec().name)).collect()
         };
         let none = claude_code_guidance(&spec, &[], &pick(&[]));
-        assert!(!none.contains("# Memory") && !none.contains("# Task cards"), "{none}");
+        assert!(none.contains("# Memory") && none.contains("The build runs on thalassa."), "{none}");
+        assert!(!none.contains("# Task cards") && !none.contains("remember") && !none.contains("forget"), "{none}");
         let all = claude_code_guidance(&spec, &[], &pick(&["remember", "forget", "task_propose", "task_withdraw"]));
         assert!(
-            all.contains("# Memory") && all.contains("The build runs on thalassa.") && all.contains("save it with the remember"),
+            all.contains("# Memory") && all.contains("The build runs on thalassa.") && all.contains("mcp__carbon6__Remember"),
             "{all}"
         );
         assert!(all.contains("# Task cards\n\nPropose useful work."), "{all}");
