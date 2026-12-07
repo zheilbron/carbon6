@@ -762,7 +762,10 @@ mod tests {
     }
 
     fn agent(text: &str) -> Kind {
-        Kind::Assistant(AssistantMessage { blocks: vec![ContentBlock { block: Some(Block::Text(text.into())) }], ..Default::default() })
+        Kind::Assistant(AssistantMessage {
+            blocks: vec![ContentBlock { block: Some(Block::Text(text.into())), ..Default::default() }],
+            ..Default::default()
+        })
     }
 
     fn start() -> Kind {
@@ -782,6 +785,7 @@ mod tests {
                         name: tool.into(),
                         input_json: json!({"to": "successor", "message": message}).to_string(),
                     })),
+                    ..Default::default()
                 }],
                 ..Default::default()
             }),
