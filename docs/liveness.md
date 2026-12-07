@@ -9,22 +9,27 @@ Every wait must either have live work behind it or produce a visible reason.
 
 Topology leads keep going by default. Turn **Keep going** on for another
 top-level session, or off to override a topology's default. Subagent turns
-are reports to their parent, not independent objectives. A work item's
-**done when** is the objective; otherwise the check uses the first message
-or the topology lead's brief. An active [goal](goals.md) still uses its own
-checks and limits.
+are reports to their parent, not independent objectives. The check reads
+recent user directions alongside the opening message or topology brief and
+any work item's **done when**. A later user direction takes precedence over
+conflicting background scope. API and unknown-origin input does not get
+the same weight as known human input. An active [goal](goals.md) still uses
+its own checks and limits.
 
 [Periodic status updates](status-updates.md) report progress without resolving
 registered waits or replacing these checks.
 
 At turn end, queued messages, running subagents, counted tasks and registered
 waits go first. A pending decision from anywhere in the tree also lets the
-session wait. When none of these is present, a short check decides whether
-the objective is done, needs a person, or should continue. If it needs a
-person, the head asks the session to open a decision card with a deadline
-and safe default rather than leave the question in chat. The prompts are
-editable. The head rechecks a wait when work settles, including on its
-regular sweep if nothing started another turn.
+session wait. When none of these is present, a short check reads the latest
+turn plus a bounded set of recent session-message receipts and replies,
+attached document titles and answered decisions. It can finish this session's
+objective after an explicit handoff, or leave it idle if it already asked for
+a specific user action or go-ahead. Neither starts another turn. If there's
+a new blocker for a person, including unclear scope or ownership, the head
+asks the session to open a decision card with a deadline and safe default.
+The prompts are editable. The head rechecks a work or decision wait when it
+settles, including on its regular sweep if nothing started another turn.
 
 The head notifies you when the objective is done or it stops: two checks
 with the same work left, a failed check, or the realm's continuation limit.

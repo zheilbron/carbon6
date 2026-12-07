@@ -1,9 +1,11 @@
 //! The implicit objective at the top of an autonomous session's tree.
 //! SQLite fences the check, the continuation, and a person's intervening input.
 
+use std::collections::HashMap;
+
 use c6_api as api;
 use c6_core::now_ms;
-use c6_proto::{SessionEvent, TurnEndReason, UserInput, session_event::Kind};
+use c6_proto::{SessionEvent, TurnEndReason, UserInput, UserMessage, content_block, session_event::Kind};
 use serde_json::{Value, json};
 use sqlx::{Row, SqliteConnection};
 
@@ -143,18 +145,20 @@ async fn interval(db: &mut SqliteConnection, id: &str, reason: Option<&str>, now
 /// transaction. A second nudge, a decision answer, or our own input isn't a miss.
 pub(crate) async fn enqueue_user(st: &HeadState, c: &NewCommand<'_>) -> anyhow::Result<()> {
     let mut tx = st.store.pool().begin_with("BEGIN IMMEDIATE").await?;
-    let idle: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM sessions s JOIN session_idle i ON i.session_id = s.id \
-         WHERE s.id = ? AND s.status = 'idle' AND s.archived = 0 AND i.enabled IS NOT 0 AND EXISTS \
-         (SELECT 1 FROM session_idle_intervals m WHERE m.session_id = s.id AND m.ended_at IS NULL) \
-         AND NOT EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id AND g.state = 'active'))",
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT m.reason FROM sessions s JOIN session_idle i ON i.session_id = s.id \
+         JOIN session_idle_intervals m ON m.session_id = s.id AND m.ended_at IS NULL \
+         WHERE s.id = ? AND s.status = 'idle' AND s.archived = 0 AND i.enabled IS NOT 0 \
+         AND NOT EXISTS(SELECT 1 FROM goals g WHERE g.session_id = s.id AND g.state = 'active')",
     )
     .bind(c.session_id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    if idle && blockers(&mut tx, c.session_id).await? == (false, false) {
-        sqlx::query("UPDATE session_idle SET misses = misses + 1, turns = 0, card_requested = 0, left_to_do = '', generation = generation + 1, state = 'ready', why = '', deferred_check = NULL WHERE session_id = ?")
-            .bind(c.session_id).execute(&mut *tx).await?;
+    if let Some(reason) = reason
+        && blockers(&mut tx, c.session_id).await? == (false, false)
+    {
+        sqlx::query("UPDATE session_idle SET misses = misses + ?, turns = 0, card_requested = 0, left_to_do = '', generation = generation + 1, state = 'ready', why = '', deferred_check = NULL WHERE session_id = ?")
+            .bind(i64::from(reason != "waiting_on_person")).bind(c.session_id).execute(&mut *tx).await?;
         interval(&mut tx, c.session_id, None, now_ms()).await?;
     }
     crate::store::insert_command(&mut tx, c, false).await?;
@@ -218,9 +222,143 @@ pub(crate) async fn sweep_at(st: &HeadState, now: i64) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn attached_objective(st: &HeadState, id: &str) -> anyhow::Result<Option<String>> {
-    let Some((work, _)) = crate::work::of_session(st, id).await?.filter(|(work, _)| !work.is_empty()) else { return Ok(None) };
-    Ok(crate::work::title_and_goal(st, &work).await.map(|(_, done)| done).filter(|done| !done.trim().is_empty()))
+fn clip(text: &str, chars: usize) -> String {
+    let text = text.trim();
+    match text.char_indices().nth(chars) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+async fn attached_context(st: &HeadState, s: &SessionRow) -> anyhow::Result<(String, String)> {
+    let Some((work, _)) = crate::work::of_session(st, &s.id).await?.filter(|(work, _)| !work.is_empty()) else {
+        return Ok((String::new(), String::new()));
+    };
+    let (_, done) = crate::work::title_and_goal(st, &work).await.unwrap_or_default();
+    let refs = crate::work::refs(st, &work).await;
+    let mut evidence = String::new();
+    for id in refs.iter().rev().filter_map(|r| r.strip_prefix("doc:")).take(4) {
+        if let Some((title, _, _)) = crate::docs::title_of(st, &s.realm, id).await {
+            evidence.push_str(&format!("Attached document (doc:{}): {}\n", clip(id, 80), clip(&title, 200)));
+        }
+    }
+    for id in refs.iter().rev().filter_map(|r| r.strip_prefix("decision:")?.parse().ok()).take(4) {
+        if let Some(d) = crate::decisions::get(st, id).await?
+            && d.realm == s.realm
+            && d.state == "answered"
+        {
+            let option = d.answer.as_ref().and_then(|a| a["option"].as_str()).unwrap_or_default();
+            evidence.push_str(&format!("Attached answered decision (decision:{id}): {}\n", clip(&d.title, 200)));
+            if !option.is_empty() {
+                evidence.push_str(&format!("  Chosen option: {}\n", clip(option, 200)));
+            }
+            if !d.note.trim().is_empty() {
+                evidence.push_str(&format!("  Answer note: {}\n", clip(&d.note, 400)));
+            }
+        }
+    }
+    Ok((clip(&done, 1000), evidence))
+}
+
+fn direct_input(event: &SessionEvent) -> Option<&UserMessage> {
+    match &event.kind {
+        Some(Kind::User(u))
+            if !u.text.trim().is_empty()
+                && u.blocked.is_empty()
+                && u.from_session_id.is_empty()
+                && u.delegated_by.is_empty()
+                && u.task_notice.is_none()
+                && !matches!(u.command.as_str(), "task-notification" | "stop-hook")
+                && !u.command_id.starts_with("idle:") =>
+        {
+            Some(u)
+        }
+        _ => None,
+    }
+}
+
+/// Separate the baseline from directions the person gave later. Provenance
+/// decides which evidence can revise the objective, not where a User event
+/// happened to fall relative to TurnStarted.
+fn scope(events: &[SessionEvent], opening: &str, done: &str) -> (String, String) {
+    let is_user = |u: &&UserMessage| u.human_origin && u.api_origin.is_none();
+    let mut recent = events.iter().rev().filter_map(direct_input).filter(is_user);
+    let latest = recent.next().map(|u| clip(&u.text, 1200));
+    let mut context = String::new();
+    if let Some(latest) = &latest {
+        context.push_str(&format!("Latest user direction: {latest}\n"));
+        for earlier in recent.take(2) {
+            context.push_str(&format!("Earlier user direction: {}\n", clip(&earlier.text, 800)));
+        }
+    }
+    for other in events.iter().rev().filter_map(direct_input).filter(|u| !is_user(u) && u.text.trim() != opening).take(2) {
+        let source = if other.api_origin.is_some() { "API" } else { "unknown sender" };
+        context.push_str(&format!("Other recent input ({source}): {}\n", clip(&other.text, 600)));
+    }
+    if !opening.is_empty() {
+        context.push_str(&format!("Opening brief (background): {opening}\n"));
+    }
+    if !done.is_empty() {
+        context.push_str(&format!("Work item's done when (background): {done}\n"));
+    }
+    // Do not copy a potentially stale work item into the agent's reminder
+    // when the session has more recent user direction. The model's `left`
+    // and `why` describe the next step in the context of that direction.
+    let objective = latest.unwrap_or_else(|| if done.is_empty() { opening.to_owned() } else { done.to_owned() });
+    (objective, context)
+}
+
+fn is_send(tool: &str) -> bool {
+    matches!(tool, "message_session" | "MessageSession" | "mcp__carbon6__message_session" | "mcp__carbon6__MessageSession")
+}
+
+/// Successful outbound calls and received inputs survive both the latest-turn
+/// boundary and the general digest's truncation. A successful send may still
+/// be queued; keep the receipt rather than implying delivery or agreement.
+fn message_evidence(events: &[SessionEvent]) -> String {
+    const LIMIT: usize = 4;
+    let mut receipts = HashMap::new();
+    let (mut sent, mut received) = (0, 0);
+    let mut evidence = String::new();
+    for event in events.iter().rev() {
+        match &event.kind {
+            Some(Kind::ToolResult(r)) if sent < LIMIT && is_send(&r.tool) && !r.is_error => {
+                receipts.insert(r.call_id.as_str(), r.output.as_str());
+            }
+            Some(Kind::Assistant(a)) if sent < LIMIT => {
+                for block in a.blocks.iter().rev() {
+                    let Some(content_block::Block::ToolUse(call)) = &block.block else { continue };
+                    if !is_send(&call.name) {
+                        continue;
+                    }
+                    let Some(receipt) = receipts.remove(call.id.as_str()) else { continue };
+                    let Ok(args) = serde_json::from_str::<Value>(&call.input_json) else { continue };
+                    let (Some(to), Some(message)) = (args["to"].as_str(), args["message"].as_str()) else { continue };
+                    evidence.push_str(&format!(
+                        "[{}] Session message accepted for {}: {}\n  Tool receipt: {}\n",
+                        event.seq,
+                        clip(to, 80),
+                        clip(message, 650),
+                        clip(receipt, 200),
+                    ));
+                    sent += 1;
+                    if sent == LIMIT {
+                        break;
+                    }
+                }
+            }
+            Some(Kind::User(u)) if received < LIMIT && !u.from_session_id.is_empty() && u.blocked.is_empty() => {
+                let from = if u.from_title.is_empty() { &u.from_session_id } else { &u.from_title };
+                evidence.push_str(&format!("[{}] Session message received from {}: {}\n", event.seq, clip(from, 100), clip(&u.text, 650)));
+                received += 1;
+            }
+            _ => {}
+        }
+        if sent == LIMIT && received == LIMIT {
+            break;
+        }
+    }
+    evidence
 }
 
 async fn close_snapshot_interval(st: &HeadState, s: &SessionRow, old: &Idle, now: i64) -> anyhow::Result<()> {
@@ -335,26 +473,27 @@ async fn observe(st: &HeadState, id: &str, now: i64) -> anyhow::Result<()> {
     interval(&mut tx, id, Some("no_work_in_flight"), now).await?;
     tx.commit().await?;
     st.registry.bump();
-    let start = events[..end_index].iter().rposition(|e| matches!(e.kind, Some(Kind::TurnStarted(_)))).unwrap_or(0);
-    let digest = crate::watchers::digest(&events[start..=end_index]);
-    let first = events.iter().find_map(|e| match &e.kind {
-        Some(Kind::User(u)) if !u.text.trim().is_empty() && u.task_notice.is_none() && !u.command_id.starts_with("idle:") => {
-            Some(u.text.clone())
-        }
-        _ => None,
-    });
     let cap = i64::from(limits.idle_check_max_turns.clamp(1, 1_000));
     tokio::spawn(async move {
         let check = tokio::time::timeout(std::time::Duration::from_secs(seconds.into()), async {
-            let objective = match attached_objective(&arc, &s.id).await? {
-                Some(done) => done,
-                None => match topology {
-                    Some(t) if first.is_none() => crate::topologies::render_lead(&arc, &s.realm, &t).await,
-                    _ => first.unwrap_or_default(),
-                },
+            let events = &events[..=end_index];
+            let start = events[..end_index].iter().rposition(|e| matches!(e.kind, Some(Kind::TurnStarted(_)))).unwrap_or(0);
+            let mut digest = crate::watchers::digest(&events[start..]);
+            let (done, attachments) = attached_context(&arc, &s).await?;
+            let opening = match (events.iter().find_map(direct_input), topology) {
+                (Some(first), _) => clip(&first.text, 1000),
+                (None, Some(t)) => clip(&crate::topologies::render_lead(&arc, &s.realm, &t).await, 1000),
+                _ => String::new(),
             };
+            let (objective, context) = scope(events, &opening, &done);
+            let messages = message_evidence(events);
+            // Use the existing prompt placeholders: edited realm prompts
+            // already showing the turn also get the evidence before it.
+            if !attachments.is_empty() || !messages.is_empty() {
+                digest = format!("Related evidence (session messages newest first):\n{attachments}{messages}\nLatest turn:\n{digest}");
+            }
             let template = crate::prompts::get(&arc, "session.idle_check", &s.realm).await;
-            let prompt = api::prompts::fill(&template, &[("objective", &objective), ("turn", &digest), ("previous", &r.left_to_do)]);
+            let prompt = api::prompts::fill(&template, &[("objective", &context), ("turn", &digest), ("previous", &r.left_to_do)]);
             let (connection, model) = crate::goals::model_for(&arc, &s).await?;
             let (v, _) = crate::watchers::ask_json(&arc, &s.realm, "idle check", &s.id, &connection, &model, prompt).await?;
             Ok::<_, anyhow::Error>((objective, v))
@@ -401,6 +540,7 @@ async fn stop(db: &mut SqliteConnection, id: &str, why: &str, now: i64) -> anyho
 
 enum Next {
     Done,
+    Wait,
     Continue,
     Card,
     Stop(String),
@@ -409,6 +549,7 @@ enum Next {
 fn next(verdict: &str, old: &Idle, left: &str, cap: i64) -> Next {
     match verdict {
         "done" => Next::Done,
+        "wait" => Next::Wait,
         "needs_you" if old.card_requested => Next::Stop("the session did not open a decision card".into()),
         "needs_you" => Next::Card,
         "continue" if old.turns > 0 && crate::goals::same(&old.left_to_do, left) => {
@@ -527,6 +668,12 @@ async fn finish(
                 .bind(&why).bind(id).execute(&mut *tx).await?;
             interval(&mut tx, id, None, now).await?;
             Some(("Keep going finished", why, false))
+        }
+        Next::Wait => {
+            sqlx::query("UPDATE session_idle SET state = 'waiting_person', why = ?, left_to_do = '', turns = 0, card_requested = 0, check_until = 0, deferred_check = NULL WHERE session_id = ?")
+                .bind(&why).bind(id).execute(&mut *tx).await?;
+            interval(&mut tx, id, Some("waiting_on_person"), now).await?;
+            None
         }
         Next::Stop(why) => {
             stop(&mut tx, id, &why, now).await?;
