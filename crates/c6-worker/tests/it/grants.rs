@@ -332,9 +332,7 @@ async fn append_targets_resolve_display_names_without_exposing_records() {
     .unwrap();
     let tool_result = |request: usize| {
         let requests = mock.requests();
-        requests.get(request)?["messages"].as_array()?.iter().rev().find(|m| m["role"] == "tool")?["content"]
-            .as_str()
-            .map(str::to_owned)
+        requests.get(request)?["messages"].as_array()?.iter().rev().find(|m| m["role"] == "tool")?["content"].as_str().map(str::to_owned)
     };
     // Wait for the tool result, not for it to succeed: the old code returns
     // an error for a display name and never opens a decision.
