@@ -379,6 +379,14 @@ async fn weekly_retrospective_keeps_notes_findings_reports_and_retirement_in_the
     const A_FINDING: &str = "FINDING-ALPHA-ONLY";
     env.send(M::POST, "realms", json!({"id": A})).await;
     env.send(M::POST, "realms", json!({"id": B})).await;
+    // There is no source session to inherit a model from. Both realms
+    // inherit the root route, and the mock connection serves every realm.
+    env.send(
+        M::PUT,
+        "settings/routes",
+        json!([{"name": "weekly", "applies_to": ["task:watch:retro-weekly"], "connection": env.conn["id"], "model": "m", "enabled": true}]),
+    )
+    .await;
     let mut notes = Vec::new();
     for (realm, text) in [(A, A_NOTE), (B, B_NOTE), ("root", ROOT_NOTE)] {
         notes.push(
