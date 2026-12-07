@@ -63,7 +63,7 @@ function acquireLock(env) {
 
 // The topologies suite also covers session-start and saved-session subagent models.
 const suites = ['workspace-open', 'motion', 'comment-sheet', 'phone-picker', 'phone-bar', 'theme',
-  'settings-lists', 'topologies', 'resource-lifecycle', 'machines-scroll', 'markdown-html', 'status-row', 'stale-transcript', 'ring-render',
+  'settings-lists', 'settings-memory', 'topologies', 'resource-lifecycle', 'machines-scroll', 'markdown-html', 'status-row', 'stale-transcript', 'ring-render',
   'transcript-press', 'transcript-times', 'selection-capture', 'message-edit', 'message-origin', 'comments-design', 'session-sheet', 'task-inspection', 'navigation-errors', 'copy-actions', 'session-history', 'decisions-review', 'subagent-decisions', 'doc-markdown', 'group-launch', 'liveness-controls'];
 const quick = ['workspace-open', 'motion', 'settings-lists', 'markdown-html', 'transcript-press', 'transcript-times', 'stale-transcript'];
 const words = value => value.trim().split(/[\s,]+/).filter(Boolean);
