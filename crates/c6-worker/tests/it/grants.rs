@@ -229,6 +229,190 @@ async fn grants_let_data_cross_realms() {
     head.shutdown().await.unwrap();
 }
 
+#[tokio::test]
+async fn append_targets_resolve_display_names_without_exposing_records() {
+    let mock = MockLlm::start().await;
+    let (head_dir, state) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let head = c6_head::start(HeadConfig {
+        data_dir: head_dir.path().to_owned(),
+        bind: vec!["127.0.0.1".parse().unwrap()],
+        ui_port: 0,
+        worker_port: 0,
+        auth: false,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let api = format!("http://127.0.0.1:{}/api/v1", head.ui_addrs[0].port());
+    let http = reqwest::Client::new();
+    use reqwest::Method as M;
+    let post = |path: &str, body: Value| http.post(format!("{api}/{path}")).json(&body).send();
+    for (id, name) in [("suggestion-box", "Idea Desk"), ("contributors", "Contributors"), ("another-desk", "Idea Desk")] {
+        assert!(post("realms", json!({"id": id, "name": name})).await.unwrap().status().is_success());
+    }
+    let write_schema = json!({"type": "object", "required": ["summary", "category"], "properties": {
+        "summary": {"type": "string"},
+        "category": {"$ref": "#/$defs/Category"}
+    }, "$defs": {"Category": {"type": "string", "enum": ["idea", "question"]}}});
+    let mut stored_schema = write_schema.clone();
+    stored_schema["properties"]["summary"]["examples"] = json!(["private example"]);
+    for name in ["suggestions", "ungranted", "expired-target"] {
+        let r = post(
+            "collections?realm=suggestion-box",
+            json!({"name": name, "schema": stored_schema, "description": "private collection notes", "keys": ["summary"]}),
+        )
+        .await
+        .unwrap();
+        assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    }
+    let record_path = "collections/suggestions/records?realm=suggestion-box";
+    let existing: Value = post(record_path, json!({"fields": {"summary": "existing row", "category": "question"}}))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let existing_id = existing["id"].as_str().unwrap();
+    let token: Value = post("auth/tokens", json!({"name": "writer", "realm": "contributors"})).await.unwrap().json().await.unwrap();
+    let token = token["token"].as_str().unwrap();
+    let as_writer = |method: M, path: &str| http.request(method, format!("{api}/{path}")).bearer_auth(token);
+    let targets = |target: &str| as_writer(M::GET, "collection-append-targets").query(&[("target", target)]).send();
+    let expired = post(
+        "grants",
+        json!({"from_realm": "suggestion-box", "to_realm": "contributors", "kind": "collection", "mode": "append",
+               "scope": {"collection": "expired-target"}, "expires_at": 1}),
+    )
+    .await
+    .unwrap();
+    assert!(expired.status().is_success());
+    let other = post(
+        "grants",
+        json!({"from_realm": "suggestion-box", "to_realm": "another-desk", "kind": "collection", "mode": "append",
+               "scope": {"collection": "ungranted"}}),
+    )
+    .await
+    .unwrap();
+    assert!(other.status().is_success());
+    let denied = targets("Idea Desk").await.unwrap();
+    let missing = targets("No Such Desk").await.unwrap();
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(missing.status(), denied.status());
+    assert_eq!(missing.text().await.unwrap(), denied.text().await.unwrap());
+
+    // An append request may name a display name, but cannot discover a scope before approval.
+    // Disambiguate the directory for requesting; then restore the duplicate to test that discovery only sees granted realms.
+    let other_realm = |name: &str| http.patch(format!("{api}/realms/another-desk")).json(&json!({"name": name})).send();
+    assert!(other_realm("Another Desk").await.unwrap().status().is_success());
+    let e = c6_head::api::new_enrollment(&head.state, None).await.unwrap();
+    enroll::enroll(&e.token).await.unwrap().save(state.path()).unwrap();
+    let worker = Worker::open(state.path(), Identity::load(state.path()).unwrap()).await.unwrap();
+    let (tx, mut rx) = watch::channel(ConnState::Connecting);
+    let stop = CancellationToken::new();
+    tokio::spawn(conn::run(worker.clone(), tx, stop.clone()));
+    c6_testkit::within("the worker to attach", rx.wait_for(|s| matches!(s, ConnState::Attached { .. }))).await.unwrap();
+    let conn: Connection = post("connections", json!({"name": "m", "base_url": mock.base_url()})).await.unwrap().json().await.unwrap();
+    mock.push(Reply::ToolCalls(vec![(
+        "grant_request".into(),
+        json!({"from_realm": "Idea Desk", "kind": "collection", "mode": "append",
+               "scope": {"collection": "suggestions"}, "why": "to file a suggestion"})
+        .to_string(),
+    )]));
+    mock.push(Reply::Text("Asked for append permission.".into()));
+    let session: Session = post(
+        "sessions",
+        json!({"worker_id": worker.identity.meta.worker_id.0, "cwd": "", "connection_id": conn.id,
+               "model": "m", "prompt": "file a suggestion", "realm": "contributors"}),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let decision = eventually("the append grant request by display name", async || {
+        let open: Vec<Decision> = http.get(format!("{api}/decisions?realm=contributors")).send().await.ok()?.json().await.ok()?;
+        open.into_iter().find(|d| d.title.contains("append suggestion-box's collection suggestions"))
+    })
+    .await;
+    let grants: Vec<c6_api::Grant> = http.get(format!("{api}/grants?realm=contributors")).send().await.unwrap().json().await.unwrap();
+    let requested = grants.iter().find(|g| g.state == "requested").unwrap();
+    assert_eq!(requested.scope, json!({"collection": "suggestions"}));
+    assert_eq!(targets("Idea Desk").await.unwrap().status(), StatusCode::FORBIDDEN);
+    eventually("the requesting turn's end", async || {
+        let d: SessionDetail = http.get(format!("{api}/sessions/{}", session.id)).send().await.ok()?.json().await.ok()?;
+        (d.session.status == SessionStatus::Idle && mock.requests().len() >= 2).then_some(())
+    })
+    .await;
+    mock.push(Reply::ToolCalls(vec![(
+        "carbon6".into(),
+        json!({"op": "collections.append_targets", "input": {"target": "Idea Desk"}}).to_string(),
+    )]));
+    mock.push(Reply::Text("Permission received.".into()));
+    assert!(post(&format!("decisions/{}/answer", decision.id), json!({"option": "Allow"})).await.unwrap().status().is_success());
+    assert!(other_realm("Idea Desk").await.unwrap().status().is_success());
+    let discovered = eventually("the session discovered the append schema through carbon6", async || {
+        let reqs = mock.requests();
+        let last = reqs.last()?["messages"].to_string();
+        (last.contains("Your grant request was allowed") && last.contains("$defs")).then_some(last)
+    })
+    .await;
+    assert!(discovered.contains("suggestions") && discovered.contains("question"));
+    assert!(!discovered.contains("private example") && !discovered.contains("existing row"));
+
+    let expected = json!({"realm": "suggestion-box", "collections": [{"name": "suggestions", "schema": write_schema}]});
+    for target in ["Idea Desk", "suggestion-box"] {
+        let found: Value = targets(target).await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        assert_eq!(found, expected);
+    }
+    let path = format!(
+        "collections/{}/records?realm={}",
+        expected["collections"][0]["name"].as_str().unwrap(),
+        expected["realm"].as_str().unwrap(),
+    );
+    let written: Value = as_writer(M::POST, &path)
+        .json(&json!({"fields": {"summary": "new suggestion", "category": "idea"}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(written["fields"]["summary"], "new suggestion");
+    let conflict = as_writer(M::POST, &path)
+        .json(&json!({"fields": {"summary": "existing row", "category": "question"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+    assert!(!conflict.text().await.unwrap().contains(existing_id));
+    let id = written["id"].as_str().unwrap();
+    for (method, path) in [
+        (M::GET, "collections?realm=suggestion-box".to_owned()),
+        (M::GET, "collections/suggestions?realm=suggestion-box".to_owned()),
+        (M::GET, record_path.to_owned()),
+        (M::POST, "collections/suggestions/query?realm=suggestion-box".to_owned()),
+        (M::GET, format!("collections/suggestions/records/{existing_id}?realm=suggestion-box")),
+        (M::PUT, format!("collections/suggestions/records/{id}?realm=suggestion-box")),
+        (M::DELETE, format!("collections/suggestions/records/{id}?realm=suggestion-box")),
+        (M::POST, "collections/ungranted/records?realm=suggestion-box".to_owned()),
+    ] {
+        let response = as_writer(method, &path)
+            .json(&json!({"fields": {"summary": "denied", "category": "idea"}, "version": 1}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    assert_eq!(http.delete(format!("{api}/grants/{}", requested.id)).send().await.unwrap().status(), StatusCode::NO_CONTENT);
+    assert_eq!(targets("Idea Desk").await.unwrap().status(), StatusCode::FORBIDDEN);
+
+    stop.cancel();
+    head.shutdown().await.unwrap();
+}
+
 /// Commons (docs/os.md §3.3): every realm reads it unless turned off;
 /// realms publish into it only with an append grant, and each record
 /// waits for your review; sessions and tokens never work in it directly.
