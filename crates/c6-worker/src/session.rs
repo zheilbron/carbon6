@@ -4738,7 +4738,7 @@ impl Actor {
     /// lazy_specs_v1: asks the head for this session's configuration if it
     /// has not been checked against the current attach and revision. The
     /// answer comes back as `SpecPulled`; only this session waits for it.
-    fn pull_spec_if_stale(&mut self) {
+    fn pull_spec_if_stale(&mut self, imported_history: bool) {
         if !self.manager.lazy.load(std::sync::atomic::Ordering::SeqCst) || self.validating || self.spec_ready() {
             return;
         }
@@ -4752,7 +4752,7 @@ impl Actor {
         let (session, epoch, digest) = (self.writer.session_id.clone(), self.writer.ownership_epoch, self.snapshot_digest.clone());
         tokio::spawn(async move {
             let _permit = pulls.acquire_owned().await;
-            let reply = link.pull_spec(&session, epoch, &digest).await.map_err(|e| format!("{e:#}"));
+            let reply = link.pull_spec(&session, epoch, &digest, imported_history).await.map_err(|e| format!("{e:#}"));
             me.send(ActorMsg::SpecPulled(generation, Box::new(reply)));
         });
     }
@@ -5095,6 +5095,17 @@ impl Actor {
         // Seal callbacks from the failed run before the supervisor rebuilds
         // its cursor, including when the runtime aborts this actor task.
         let _shell_contexts = CancelShellContexts(self.session_tools.clone());
+        let imported_history = if self.writer.ownership_epoch == 0 {
+            match self.journal.has_imported_history(&self.writer.session_id).await {
+                Ok(imported) => imported,
+                Err(e) => {
+                    error!(session = %self.writer.session_id, "checking the replay admission fence: {e:#}");
+                    return;
+                }
+            }
+        } else {
+            false
+        };
         match self.journal.events_after(&self.writer.session_id, 0, u32::MAX).await {
             Ok(events) => {
                 if let Some(last) = events.last() {
@@ -5166,6 +5177,10 @@ impl Actor {
         let mut cache_warm_job: Option<CacheWarmJob> = None;
         let mut cache_warm_key: Option<CacheWarmKey> = None;
         let mut pending_spec: Option<Box<CreateSession>> = None;
+        let mut detached_replay_pending = false;
+        // In particular, do not attach the old FIFO and follow its output
+        // before validation: idle native output can open a turn on its own.
+        let mut native_import_unchecked = imported_history && self.runs_claude_code();
         let mut pending_resumes = VecDeque::new();
         self.rewinds = recover_rewind_queue(self.runs_claude_code(), std::mem::take(&mut self.rewinds), reset);
         loop {
@@ -5173,9 +5188,17 @@ impl Actor {
             // slot or Claude's native background work. Reading the final
             // native-task notification will bring us back to this boundary.
             // A lazy pull below still runs while a newer revision is unchecked.
-            let spec_checked = !self.manager.lazy.load(Ordering::SeqCst) || !self.link.is_connected() || self.spec_ready();
-            if running.is_none() && pending_spec.is_some() && spec_checked && self.claude.as_ref().is_none_or(|p| p.trim_quiet()) {
-                if let Err(e) = self.refresh_spec(&pending_spec.take().expect("checked")).await {
+            let spec_checked = self.spec_ready()
+                || (!native_import_unchecked
+                    && !detached_replay_pending
+                    && (!self.manager.lazy.load(Ordering::SeqCst) || !self.link.is_connected()));
+            if running.is_none()
+                && pending_spec.is_some()
+                && spec_checked
+                && (detached_replay_pending || self.claude.as_ref().is_none_or(|p| p.trim_quiet()))
+            {
+                let detached_replay = std::mem::take(&mut detached_replay_pending);
+                if let Err(e) = self.refresh_spec(&pending_spec.take().expect("checked"), detached_replay).await {
                     error!(session = %self.writer.session_id, "refreshing session configuration: {e:#}");
                     return;
                 }
@@ -5185,6 +5208,10 @@ impl Actor {
                     self.running_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
             }
+            if self.spec_ready() && pending_spec.is_none() {
+                native_import_unchecked = false;
+            }
+            let native_replay_blocked = native_import_unchecked || (detached_replay_pending && self.runs_claude_code());
             // Recovery's editable continuation text must be rendered from the
             // refreshed prompts, not captured before the attach handshake.
             if self.spec_ready()
@@ -5195,7 +5222,8 @@ impl Actor {
                     let _ = actor.send(resume);
                 }
             }
-            while running.is_none()
+            while !native_replay_blocked
+                && running.is_none()
                 && let Some((command_id, to_seq, restore)) = self.rewinds.front().cloned()
             {
                 // Recovery and head redelivery may queue the same receipt.
@@ -5258,7 +5286,7 @@ impl Actor {
                 self.rewinds.pop_front();
                 rewind_blocked = false;
             }
-            if !rewind_blocked && running.is_none() && self.runs_claude_code() && self.claude.is_none() {
+            if !native_replay_blocked && !rewind_blocked && running.is_none() && self.runs_claude_code() && self.claude.is_none() {
                 let recovery = adoption
                     .get_or_insert_with(|| HeldAdoptionRecovery::new(gate.clone(), adoption_budget, crate::disk::retry_delays(&self.spec)));
                 if recovery.check(&adoption_writer, self.take_up_held()).await {
@@ -5296,6 +5324,7 @@ impl Actor {
                 return;
             }
             let can_start = self.spec_ready()
+                && !native_replay_blocked
                 && !rewind_blocked
                 && !adoption_blocked
                 && running.is_none()
@@ -5398,7 +5427,7 @@ impl Actor {
                 }
             }
             if dormant_retry.is_none() {
-                self.pull_spec_if_stale();
+                self.pull_spec_if_stale(imported_history);
             }
             // A merge window or a ready fan-in group, never an hourly wake count.
             let waiting_to_wake = !rewind_blocked && !adoption_blocked && running.is_none() && self.deferred.iter().any(|(_, wake)| *wake);
@@ -5406,7 +5435,8 @@ impl Actor {
             // Maintenance blocks runtime replacement, not idle notice guards:
             // there is no model turn for a callback to join while it runs.
             let turn_running = running.is_some() && !maintenance_running;
-            let candidate = if rewind_blocked
+            let candidate = if native_replay_blocked
+                || rewind_blocked
                 || adoption_blocked
                 || running.is_some()
                 || retry_at.is_some()
@@ -5670,6 +5700,9 @@ impl Actor {
                         );
                     }
                     Some(ActorMsg::RefreshSpec(spec)) => {
+                        if detached_replay_pending {
+                            continue; // only an authoritative pull can supersede the scrub
+                        }
                         let mut candidate = self.refreshed_spec(&spec);
                         if let Some(pending) = pending_spec.as_ref()
                             && newer_topology(&spec, pending).is_some()
@@ -5718,7 +5751,17 @@ impl Actor {
                                 // carries the same settings) is queued; only then
                                 // does the session count as checked, so no turn
                                 // starts on the old configuration.
+                                if imported_history && reply.refresh.is_none() && reply.digest.is_empty() {
+                                    // An empty replay reply authorizes no memory. The
+                                    // cached spec and rendered prompt can both contain
+                                    // notes selected under a different session's scope.
+                                    let mut derived = self.spec.derived();
+                                    derived.memories_json.clear();
+                                    detached_replay_pending = true;
+                                    pending_spec = Some(Box::new(derived));
+                                }
                                 if let Some(c6_proto::SessionCommand { kind: Some(session_command::Kind::RefreshSpec(spec)), .. }) = reply.refresh {
+                                    detached_replay_pending = false;
                                     let _ = me.send(ActorMsg::NoticeLimits(notice_limits_of(&spec)));
                                     let _ = me.send(ActorMsg::RefreshSpec(Box::new(spec)));
                                 }
@@ -6264,7 +6307,7 @@ impl Actor {
                 }
                 // Claude Code wrote while no turn ran: a background task's
                 // progress, or a turn it starts by itself.
-                line = async { self.claude.as_mut().expect("checked").next_line().await }, if !rewind_blocked && !adoption_blocked && running.is_none() && self.claude.is_some() => {
+                line = async { self.claude.as_mut().expect("checked").next_line().await }, if !native_replay_blocked && !rewind_blocked && !adoption_blocked && running.is_none() && self.claude.is_some() => {
                     match line {
                         None => {
                             let unsent = self.claude.take().expect("checked").exited().await;
@@ -8234,12 +8277,12 @@ impl Actor {
         spec
     }
 
-    /// Install one head-authorized snapshot, never the session state carried
-    /// by a CreateSession envelope. Called only with no supervised turn and,
-    /// for Claude Code, no native task or unread output.
-    async fn refresh_spec(&mut self, fresh: &CreateSession) -> anyhow::Result<()> {
+    /// Install head settings or scrub a detached replay's cached memory. An
+    /// ordinary native refresh waits for quiet; a stale replay launch cannot
+    /// be allowed to run just to reach that boundary.
+    async fn refresh_spec(&mut self, fresh: &CreateSession, detached_replay: bool) -> anyhow::Result<()> {
         let spec = self.refreshed_spec(fresh);
-        if spec.derived() == self.spec.derived() && !self.needs_config_rebuild {
+        if !detached_replay && spec.derived() == self.spec.derived() && !self.needs_config_rebuild {
             // Recovery runs before the head link exists. Rehydrate external
             // bridge clients now, without manufacturing a changed-config line.
             if self.runs_claude_code() && self.tools.is_empty() && !matches!(spec.mcp_servers_json.as_str(), "" | "[]") {
@@ -8262,7 +8305,7 @@ impl Actor {
         let (prompt, tools, errors) = if self.runs_claude_code() {
             let built = self.manager.session_tool_set(&sid, &spec, &self.started, ToolProfile::Claude).await;
             let tools: Vec<_> = built.tools.into_iter().filter(|tool| tool.spec().name.starts_with("mcp__")).collect();
-            let prompt = if self.spec.topology_assignment() != spec.topology_assignment() {
+            let prompt = if detached_replay || self.spec.topology_assignment() != spec.topology_assignment() {
                 let bridge: Vec<_> = claude_code_subagent_tools(&spec, &labels).into_iter().chain(tools.iter().cloned()).collect();
                 claude_code_system_prompt(&spec, &labels, &bridge)
             } else {
@@ -8288,6 +8331,24 @@ impl Actor {
         } else {
             visible_tool_names(&spec, &tools)
         };
+        if detached_replay && self.runs_claude_code() {
+            if let Some(mut process) = self.claude.take_if(|p| p.launch().system_prompt.as_deref() != Some(prompt.as_str())) {
+                self.inbox.lock().unwrap().requeue(process.take_unsent());
+                process.close_for_replacement().await?;
+            }
+            if self.claude.is_none() {
+                let events = self.journal.events_after(&sid, 0, u32::MAX).await?;
+                let conversation = journal_claude_conversation(&self.journal, &sid, &spec, &events).await?;
+                crate::claude_code::retire_stale_replay_runtime(
+                    &self.manager.claude_dir().join("held"),
+                    &sid,
+                    &conversation.id,
+                    &prompt,
+                    &self.journal,
+                )
+                .await?;
+            }
+        }
         self.needs_config_rebuild = false;
         if spec.derived() == self.spec.derived() && prompt == self.started.system_prompt && names == self.started.tools {
             self.tools = tools;

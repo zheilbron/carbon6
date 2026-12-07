@@ -138,14 +138,6 @@ message ControlOpen {
   string token = 1;
 }
 
-message SpecPull {
-  uint64 request_id = 1;
-  string session_id = 2;
-  uint64 ownership_epoch = 3;
-  // Digest of the derived configuration the worker has installed; empty if none.
-  string have_digest = 4;
-}
-
 // Observational, best-effort telemetry; JSON c6_api::machines::MachineSample.
 // Peers without this message ignore the enclosing oneof tag.
 // JSON evolution must tolerate unknown and omitted fields across peer versions.

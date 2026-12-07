@@ -158,13 +158,24 @@ impl HeadLink {
 
     /// Asks the head for a session's current configuration, given the digest
     /// of what it last gave (docs/control-plane.md §5.3).
-    pub(crate) async fn pull_spec(&self, session_id: &str, ownership_epoch: u64, have_digest: &str) -> anyhow::Result<c6_proto::SpecReply> {
+    pub(crate) async fn pull_spec(
+        &self,
+        session_id: &str,
+        ownership_epoch: u64,
+        have_digest: &str,
+        imported_history: bool,
+    ) -> anyhow::Result<c6_proto::SpecReply> {
         let tx = self.outbound.lock().unwrap().clone().ok_or_else(|| anyhow!("not connected to the head"))?;
         let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
         let (done, wait) = oneshot::channel();
         self.spec_pulls.lock().unwrap().insert(request_id, done);
-        let pull =
-            c6_proto::SpecPull { request_id, session_id: session_id.to_owned(), ownership_epoch, have_digest: have_digest.to_owned() };
+        let pull = c6_proto::SpecPull {
+            request_id,
+            session_id: session_id.to_owned(),
+            ownership_epoch,
+            have_digest: have_digest.to_owned(),
+            imported_history,
+        };
         if tx.send(WorkerMsg { msg: Some(worker_msg::Msg::SpecPull(pull)) }).await.is_err() {
             self.spec_pulls.lock().unwrap().remove(&request_id);
             bail!("head connection closed while checking configuration");

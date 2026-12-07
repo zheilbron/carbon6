@@ -1541,6 +1541,16 @@ impl Journal {
         Ok(())
     }
 
+    /// Imported history is already acknowledged and is never sent by upload.
+    /// A locally created session stays false even after its Started is acked.
+    pub(crate) async fn has_imported_history(&self, session_id: &str) -> anyhow::Result<bool> {
+        Ok(sqlx::query_scalar::<_, bool>("SELECT imported_through > 0 FROM sessions WHERE id = ?")
+            .bind(session_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .unwrap_or(false))
+    }
+
     /// Sessions with events the head has not acknowledged.
     pub async fn unacked(&self) -> anyhow::Result<Vec<Cursor>> {
         let query = "SELECT id, last_seq, acked_seq, COALESCE(epoch, 0) AS epoch

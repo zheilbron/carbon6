@@ -1100,3 +1100,15 @@ message ClaudeAuthReport {
   bool success = 4;
   string credential_revision = 5;
 }
+
+// A worker's lazy session configuration check, carried on Attach.
+message SpecPull {
+  uint64 request_id = 1;
+  string session_id = 2;
+  uint64 ownership_epoch = 3;
+  // Digest of the derived configuration the worker has installed; empty if none.
+  string have_digest = 4;
+  // This epoch-zero journal has imported history, not a new Started to upload.
+  // May allow an empty reply when there is no Head row; never authorizes a snapshot.
+  bool imported_history = 5;
+}

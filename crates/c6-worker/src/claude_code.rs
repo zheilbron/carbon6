@@ -2490,6 +2490,25 @@ pub async fn stop_held_for_rewind(held: &Path, session: &str, journal: &crate::j
     stop_session_held(held, session, journal, false, || {}).await
 }
 
+/// An unregistered replay has no authorized Head snapshot. Check the saved
+/// launch without attaching its FIFO or observer; retire a stale session-owned
+/// runtime before it can accept input or have its buffered work followed.
+pub(crate) async fn retire_stale_replay_runtime(
+    held: &Path,
+    session: &str,
+    conversation: &str,
+    prompt: &str,
+    journal: &crate::journal::Journal,
+) -> anyhow::Result<()> {
+    let Some((record, _)) = Process::held_record(held, conversation)? else { return Ok(()) };
+    let meta = read_held_metadata(&record.join("meta.json"))?;
+    anyhow::ensure!(meta.session == session, "Held Claude Code replay runtime belongs to a different session");
+    if meta.launch.system_prompt.as_deref() != Some(prompt) {
+        stop_session_held(held, session, journal, true, || {}).await?;
+    }
+    Ok(())
+}
+
 /// A held CLI can be idle even though the worker never recorded its reply.
 /// A raw line can also have partially committed to multiple session logs,
 /// so rewinding its output cursor is not safe. Retire the runtime instead;

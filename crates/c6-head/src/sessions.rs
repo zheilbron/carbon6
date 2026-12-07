@@ -1042,7 +1042,9 @@ pub(crate) async fn refresh_spec(st: &HeadState, row: &SessionRow) -> anyhow::Re
 /// (lazy_specs_v1, docs/control-plane.md §5.3): the current derived snapshot,
 /// unless the worker's digest says it already has it. A new local child can
 /// pull before its Started event has reached the head: such a pull must not
-/// validate a parent snapshot under the child's identity.
+/// validate a parent snapshot under the child's identity. An imported legacy
+/// journal cannot upload its already-acknowledged Started, so permit a
+/// detached replay with no head configuration, never a scoped snapshot.
 pub async fn spec_reply(st: &HeadState, worker: WorkerId, capabilities: &[String], pull: c6_proto::SpecPull) -> c6_proto::SpecReply {
     // Read before building: a change made meanwhile has a newer revision,
     // so the worker asks again.
@@ -1056,6 +1058,12 @@ pub async fn spec_reply(st: &HeadState, worker: WorkerId, capabilities: &[String
     };
     let result: anyhow::Result<()> = async {
         let Some(row) = st.store.session(&pull.session_id).await? else {
+            if pull.imported_history
+                && pull.ownership_epoch == 0
+                && st.store.worker(worker).await?.is_some_and(|w| w.revoked_at.is_none() && w.role != "memex")
+            {
+                return Ok(());
+            }
             anyhow::bail!("waiting for the session's Started event");
         };
         if row.worker_id != worker.to_string()

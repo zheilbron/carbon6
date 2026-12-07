@@ -488,3 +488,9 @@ carbon6.v1.ClaudeAuthReport 2 string connection_id
 carbon6.v1.ClaudeAuthReport 3 string os_user
 carbon6.v1.ClaudeAuthReport 4 bool success
 carbon6.v1.ClaudeAuthReport 5 string credential_revision
+carbon6.v1.MemoryUpdate 5 optional:string summary
+carbon6.v1.SpecPull 1 uint64 request_id
+carbon6.v1.SpecPull 2 string session_id
+carbon6.v1.SpecPull 3 uint64 ownership_epoch
+carbon6.v1.SpecPull 4 string have_digest
+carbon6.v1.SpecPull 5 bool imported_history
