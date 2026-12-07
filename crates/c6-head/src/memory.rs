@@ -823,6 +823,94 @@ mod index_tests {
     }
 
     #[tokio::test]
+    async fn replay_spec_pull_gives_no_snapshot_and_does_not_bypass_started_or_ownership() {
+        use prost::Message;
+
+        let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let worker = c6_core::WorkerId::new();
+        st.store
+            .insert_worker(
+                &crate::store::NewWorker {
+                    id: worker,
+                    name: "replay worker",
+                    hostname: "localhost",
+                    os: "",
+                    arch: "",
+                    version: "",
+                    cert_serial: "01",
+                },
+                "",
+                1,
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE sessions SET worker_id=?, status='starting' WHERE id='session'")
+            .bind(worker.to_string())
+            .execute(&st.store.pool)
+            .await
+            .unwrap();
+        let pull = |id: &str, epoch: u64, imported: bool| {
+            let mut bytes = c6_proto::SpecPull { session_id: id.into(), ownership_epoch: epoch, ..Default::default() }.encode_to_vec();
+            if imported {
+                // SpecPull tag 5: use wire bytes so this test builds before the fix.
+                bytes.extend_from_slice(&[0x28, 1]);
+            }
+            c6_proto::SpecPull::decode(bytes.as_slice()).unwrap()
+        };
+        let caps = vec![c6_proto::LAZY_SPECS_CAPABILITY.to_owned()];
+        let fresh = crate::sessions::spec_reply(st, worker, &caps, pull("local-child", 0, false)).await;
+        assert!(!fresh.error.is_empty() && fresh.refresh.is_none(), "a fresh child must wait for its own Started projection");
+        let pending = crate::sessions::spec_reply(st, worker, &caps, pull("session", 0, true)).await;
+        assert!(!pending.error.is_empty() && pending.refresh.is_none(), "replay cannot bypass the owned pending row fence");
+        let wrong_epoch = crate::sessions::spec_reply(st, worker, &caps, pull("local-child", 1, true)).await;
+        assert!(!wrong_epoch.error.is_empty(), "only detached legacy epoch-zero replay is eligible");
+        let unregistered = crate::sessions::spec_reply(st, c6_core::WorkerId::new(), &caps, pull("local-child", 0, true)).await;
+        assert!(!unregistered.error.is_empty(), "replay fallback requires an enrolled worker");
+        let replay = crate::sessions::spec_reply(st, worker, &caps, pull("local-child", 0, true)).await;
+        assert!(replay.error.is_empty() && replay.refresh.is_none() && replay.digest.is_empty(), "detached replay must not get a snapshot");
+        assert!(visible_for_session(st, "local-child").await.is_err(), "replay does not authorize live memory");
+
+        for id in ["session", "local-child"] {
+            st.store
+                .ingest(
+                    worker,
+                    id,
+                    &[c6_proto::SessionEvent {
+                        seq: 1,
+                        ts_ms: 1,
+                        kind: Some(c6_proto::session_event::Kind::Started(c6_proto::SessionStarted {
+                            parent_session_id: if id == "local-child" { "session".into() } else { String::new() },
+                            repo: format!("github.com/example/{id}"),
+                            cwd: "/work".into(),
+                            ..Default::default()
+                        })),
+                    }],
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            put(
+                st,
+                api::Memory { id: id.into(), text: id.into(), scope: format!("repo:github.com/example/{id}"), ..Default::default() },
+                "home",
+            )
+            .await
+            .unwrap();
+        }
+        let foreign = crate::sessions::spec_reply(st, c6_core::WorkerId::new(), &caps, pull("local-child", 0, true)).await;
+        assert!(foreign.refresh.is_none() && foreign.digest.is_empty(), "a replay hint cannot grant access to a foreign row");
+        let started = crate::sessions::spec_reply(st, worker, &caps, pull("local-child", 0, false)).await;
+        assert!(started.error.is_empty() && !started.digest.is_empty());
+        let Some(c6_proto::session_command::Kind::RefreshSpec(spec)) = started.refresh.and_then(|cmd| cmd.kind) else {
+            panic!("expected the child's authoritative snapshot");
+        };
+        let notes: Vec<Value> = serde_json::from_str(&spec.memories_json).unwrap();
+        assert_eq!(notes.iter().map(|n| n["id"].as_str().unwrap()).collect::<Vec<_>>(), ["local-child"]);
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn session_memory_events_cannot_replace_or_forget_foreign_notes() {
         let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
         let st = &head.state;

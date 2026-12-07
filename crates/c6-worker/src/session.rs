@@ -17279,6 +17279,74 @@ trace(dict(kind='eof'))
     }
 
     #[tokio::test]
+    async fn detached_native_replay_waits_for_spec_then_scrubs_prompt_and_stale_held_runtime() {
+        if !c6_testkit::have("python3") {
+            return;
+        }
+        let (dir, manager) = rewind_test_manager().await;
+        let held = manager.claude_dir().join("held");
+        let _cleanup = crate::claude_code::tests::HeldFixtureCleanup(held.clone());
+        let (mut spec, mut started, bin) = rewind_held_fixture(dir.path());
+        const PARENT_NOTE: &str = "PARENT-MEMORY-MUST-NOT-REACH-NATIVE-REPLAY";
+        spec.memories_json = serde_json::json!([{"id":"parent", "text":PARENT_NOTE, "_memory_scope_verified":true}]).to_string();
+        started.system_prompt = format!("Saved Claude prompt\n\n# Memory\n- {PARENT_NOTE}");
+        manager.journal.import("s", &spec, &[ev(1, session_event::Kind::Started(started))]).await.unwrap();
+        // An old process has model output waiting to be followed. The actor
+        // must neither adopt it before the reply nor keep it after the scrub.
+        let script = std::fs::read_to_string(&bin).unwrap().replace(
+            "for line in sys.stdin:",
+            "emit(dict(type='assistant', message=dict(content=[dict(type='text', text='stale autonomous work')], stop_reason='end_turn'), parent_tool_use_id=None))\nfor line in sys.stdin:",
+        );
+        std::fs::write(&bin, script).unwrap();
+        leave_rewind_held(&manager, &spec, &bin, dir.path(), "s").await;
+        let (record, _) = crate::claude_code::Process::held_record(&held, "s").unwrap().unwrap();
+        c6_testkit::eventually("buffered output from the stale launch", async || {
+            std::fs::read_to_string(record.join("out")).ok()?.contains("stale autonomous work").then_some(())
+        })
+        .await;
+
+        let (tx, rx) = crate::link::WorkerTx::new();
+        manager.await_initial_specs();
+        manager.configure_lazy(true, 4);
+        manager.link.connected(tx);
+        manager.load("s").await.unwrap().unwrap();
+        let pull = c6_testkit::within("the native replay's SpecPull", async {
+            while let Some(msg) = rx.next().await {
+                if let Some(c6_proto::worker_msg::Msg::SpecPull(pull)) = msg.msg {
+                    return pull;
+                }
+            }
+            panic!("worker stopped before validation");
+        })
+        .await;
+        rewind_actor_barrier(&manager, "withhold-native-spec-1").await;
+        rewind_actor_barrier(&manager, "withhold-native-spec-2").await;
+        let work_started = |events: &[SessionEvent]| {
+            events.iter().any(|e| matches!(e.kind, Some(session_event::Kind::TurnStarted(_) | session_event::Kind::Assistant(_))))
+        };
+        assert!(!work_started(&manager.journal.events_after("s", 0, u32::MAX).await.unwrap()));
+        assert!(crate::claude_code::held_record_owned(&held, "s"), "no retirement before the replay decision");
+        manager.link.on_spec_reply(c6_proto::SpecReply {
+            request_id: pull.request_id,
+            session_id: "s".into(),
+            rev: 4,
+            ..Default::default()
+        });
+        let refreshed = c6_testkit::eventually("a safe persisted native replay prompt", async || {
+            let events = manager.journal.events_after("s", 0, u32::MAX).await.unwrap();
+            events.into_iter().find_map(|e| match e.kind {
+                Some(session_event::Kind::SpecRefreshed(r)) => Some(r),
+                _ => None,
+            })
+        })
+        .await;
+        assert!(!refreshed.system_prompt.is_empty() && !refreshed.system_prompt.contains(PARENT_NOTE));
+        assert!(refreshed.spec.unwrap().memories_json.is_empty());
+        assert!(crate::claude_code::Process::held_record(&held, "s").unwrap().is_none(), "retire the old launch before the commit");
+        assert!(!work_started(&manager.journal.events_after("s", 0, u32::MAX).await.unwrap()));
+    }
+
+    #[tokio::test]
     async fn metadata_loss_cleanup_serializes_pending_publication_and_retry_authorization() {
         if !c6_testkit::have("python3") {
             return;

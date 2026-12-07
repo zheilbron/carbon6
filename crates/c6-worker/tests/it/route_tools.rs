@@ -231,6 +231,8 @@ struct LegacyStarted {
     model: Option<ModelSpec>,
     #[prost(string, tag = "3")]
     cwd: String,
+    #[prost(string, tag = "4")]
+    system_prompt: String,
     #[prost(string, repeated, tag = "5")]
     tools: Vec<String>,
     #[prost(string, tag = "6")]
@@ -257,6 +259,13 @@ async fn legacy_subagents_keep_hosted_search_after_reload_and_restore() {
     };
     let spec = CreateSession {
         model: Some(model.clone()),
+        memories_json: json!([{
+            "id": "parent-only",
+            "text": "PARENT-ONLY-VERIFIED-MEMORY",
+            "scope": "project:parent-only",
+            "_memory_scope_verified": true,
+        }])
+        .to_string(),
         delegation: Some(Delegation {
             parent_session_id: root.id.clone(),
             root_session_id: root.id.clone(),
@@ -268,6 +277,7 @@ async fn legacy_subagents_keep_hosted_search_after_reload_and_restore() {
     let legacy = LegacyStarted {
         model: Some(model),
         cwd: spec.cwd.clone(),
+        system_prompt: "Saved child prompt\n\n# Memory\n- PARENT-ONLY-VERIFIED-MEMORY\n".into(),
         tools: vec!["Read".into()],
         tool_profile: "claude".into(),
         parent_session_id: root.id,
@@ -304,7 +314,7 @@ async fn legacy_subagents_keep_hosted_search_after_reload_and_restore() {
             })
             .await
             .unwrap();
-        eventually("the legacy subagent's turn to end", async || {
+        eventually(&format!("{id}'s turn to end"), async || {
             let events = running.worker.journal.events_after(id, 0, u32::MAX).await.ok()?;
             events.iter().any(|e| matches!(e.kind, Some(session_event::Kind::TurnEnded(_)))).then_some(())
         })
@@ -312,6 +322,7 @@ async fn legacy_subagents_keep_hosted_search_after_reload_and_restore() {
         let captured = requests.lock().unwrap().clone();
         assert_eq!(captured.len(), i + 1);
         assert!(has_hosted_search(&captured[i]));
+        assert!(!captured[i].to_string().contains("PARENT-ONLY-VERIFIED-MEMORY"), "{id} must not use the parent's scoped snapshot");
     }
     running.stop().await;
     server.abort();
