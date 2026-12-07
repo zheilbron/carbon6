@@ -76,6 +76,7 @@ pub fn router(state: Arc<HeadState>) -> Router {
         .route("/api/v1/templates/{name}/run", post(run_template))
         .route("/api/v1/memories", get(list_memories).post(create_memory))
         .route("/api/v1/memories/{id}", put(update_memory).delete(delete_memory))
+        .route("/api/v1/memory-root-proposals", post(propose_root_memory))
         .route("/api/v1/automations", get(list_automations).post(create_automation))
         .route("/api/v1/automations/{id}", axum::routing::patch(update_automation).delete(delete_automation))
         .route("/api/v1/automations/{id}/run", post(run_automation))
@@ -994,6 +995,7 @@ async fn switch_connection_alias(
     Json(req): Json<api::SwitchConnectionAlias>,
 ) -> ApiResult<Json<api::Connection>> {
     let alias = crate::aliases::switch(&st.store, &id, &req.target_id, &connection_actor(&caller)).await?;
+    st.registry.config_changed(); // Account-scoped memory follows the effective alias target.
     let row = st.store.connection(&id).await?.ok_or_else(|| crate::not_found("no such connection alias"))?;
     Ok(Json(alias_view(&st, connection_view(row), alias).await?))
 }
@@ -2599,23 +2601,34 @@ async fn create_memory(
     Json(mut m): Json<api::Memory>,
 ) -> ApiResult<Json<api::Memory>> {
     m.id = String::new();
-    let realm = caller.realm_for_new(None)?;
-    Ok(Json(crate::memory::put(&st, m, &realm).await?))
+    Ok(Json(crate::memory::put_from_settings(&st, m, &caller, false).await?))
 }
 
 async fn update_memory(
     State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
     Json(mut m): Json<api::Memory>,
 ) -> ApiResult<Json<api::Memory>> {
     m.id = id;
-    // Admitted only if the note is in the caller's realm; it stays there.
-    Ok(Json(crate::memory::put(&st, m, crate::realms::HOME).await?))
+    Ok(Json(crate::memory::put_from_settings(&st, m, &caller, true).await?))
 }
 
-async fn delete_memory(State(st): State<Arc<HeadState>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
-    crate::memory::delete(&st, &id).await?;
+async fn delete_memory(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    crate::memory::delete_from_settings(&st, &id, &caller).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn propose_root_memory(
+    State(st): State<Arc<HeadState>>,
+    Extension(caller): Extension<Caller>,
+    Json(p): Json<api::MemoryRootProposal>,
+) -> ApiResult<Json<api::Decision>> {
+    Ok(Json(crate::memory::propose_root(&st, &caller, &p.id).await?))
 }
 
 /// Triggers the caller may see; `?realm=`: one realm's.

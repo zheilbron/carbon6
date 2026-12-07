@@ -212,6 +212,9 @@ message MemoryUpdate {
   // A label the note applies to; empty: every session.
   string scope = 3;
   string text = 4;
+  // An authored single-line preview. Absent does not replace the preview
+  // on an unchanged body; an explicit empty string clears it.
+  optional string summary = 5;
 }
 
 // A deliverable the agent published (publish_file): the file's content as

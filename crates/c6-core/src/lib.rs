@@ -21,6 +21,13 @@ pub mod wal;
 /// `PROTOCOL_VERSION - 1`.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Authored memory previews are short single-line rules, measured in UTF-8 bytes.
+pub const MEMORY_SUMMARY_BYTES: usize = 240;
+
+pub fn valid_memory_summary(s: &str) -> bool {
+    s.trim().len() <= MEMORY_SUMMARY_BYTES && !s.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
 /// Version of this build, shared by `c6h` and `c6w`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

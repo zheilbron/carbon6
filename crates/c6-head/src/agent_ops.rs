@@ -218,6 +218,7 @@ const MAKE: &[&str] = &[
     "workflows.run",
     "decisions.add",
     "memories.create",
+    "memories.propose_root",
     "memex.notes.create",
     "memex.trails.append",
     "memex.ingest",

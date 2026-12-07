@@ -16,6 +16,7 @@ pub struct MemoryChange {
     pub id: String,
     pub scope: String,
     pub text: String,
+    pub summary: Option<String>,
 }
 
 pub type MemorySink = tokio::sync::mpsc::UnboundedSender<MemoryChange>;
@@ -54,7 +55,8 @@ impl Tool for Remember {
             parameters: json!({"type": "object", "properties": {
                 "text": {"type": "string", "description": "The note: one fact, self-contained"},
                 "scope": {"type": "string", "description": "A label, or empty for every session"},
-                "replaces": {"type": "string", "description": "The id of a note this one replaces"}
+                "replaces": {"type": "string", "description": "The id of a note this one replaces"},
+                "summary": {"type": "string", "description": "An optional single-line preview or short rule (up to 240 UTF-8 bytes). An empty string clears it."}
             }, "required": ["text"], "additionalProperties": false}),
         }
     }
@@ -73,8 +75,18 @@ impl Tool for Remember {
         if scope.contains(char::is_whitespace) || scope.contains(',') {
             return ToolOutput::err("scope is a single label (or empty)");
         }
+        let summary = match &input["summary"] {
+            Value::Null => None,
+            Value::String(s) if c6_core::valid_memory_summary(s) => Some(s.trim().to_owned()),
+            _ => {
+                return ToolOutput::err(format!(
+                    "a memory summary must be one line of at most {} UTF-8 bytes",
+                    c6_core::MEMORY_SUMMARY_BYTES
+                ));
+            }
+        };
         let id = input["replaces"].as_str().map(str::trim).filter(|r| !r.is_empty()).map(str::to_owned).unwrap_or_else(new_id);
-        let change = MemoryChange { op: "remember".into(), id: id.clone(), scope: scope.clone(), text: text.to_owned() };
+        let change = MemoryChange { op: "remember".into(), id: id.clone(), scope: scope.clone(), text: text.to_owned(), summary };
         if sink.send(change).is_err() {
             return ToolOutput::err("memory is not available here");
         }
@@ -110,7 +122,7 @@ impl Tool for Forget {
     async fn call(&self, ctx: &ToolCtx, input: Value) -> ToolOutput {
         let Some(sink) = ctx.session.memory() else { return ToolOutput::err("memory is not available here") };
         let Some(id) = input["id"].as_str().map(str::trim).filter(|i| !i.is_empty()) else { return ToolOutput::err("id is required") };
-        let change = MemoryChange { op: "forget".into(), id: id.to_owned(), scope: String::new(), text: String::new() };
+        let change = MemoryChange { op: "forget".into(), id: id.to_owned(), scope: String::new(), text: String::new(), summary: None };
         if sink.send(change).is_err() {
             return ToolOutput::err("memory is not available here");
         }

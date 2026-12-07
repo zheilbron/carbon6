@@ -5994,7 +5994,7 @@ impl Actor {
                         if self.spec.incognito {
                             continue;
                         }
-                        let update = c6_proto::MemoryUpdate { op: m.op, id: m.id, scope: m.scope, text: m.text };
+                        let update = c6_proto::MemoryUpdate { op: m.op, id: m.id, scope: m.scope, text: m.text, summary: m.summary };
                         if let Err(e) = self.writer.append(session_event::Kind::Memory(update)).await {
                             error!(session = %self.writer.session_id, "recording a memory change: {e:#}");
                             return;

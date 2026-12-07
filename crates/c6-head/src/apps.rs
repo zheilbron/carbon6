@@ -582,7 +582,7 @@ pub async fn export(st: &HeadState, realm: &str, data: bool) -> anyhow::Result<a
         });
     }
     for m in crate::memory::list(st, &crate::realms::Caller::in_realm(realm)).await? {
-        p.contents.memory.push(json!({"scope": m.scope, "text": m.text}));
+        p.contents.memory.push(json!({"scope": m.scope, "text": m.text, "summary": m.summary, "topic": m.topic}));
     }
     p.permissions.secrets =
         sqlx::query_scalar("SELECT name FROM secrets WHERE realm = ? ORDER BY name").bind(realm).fetch_all(&st.store.pool).await?;

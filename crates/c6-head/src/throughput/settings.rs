@@ -101,6 +101,9 @@ async fn snapshot(conn: &mut SqliteConnection, realm: &str, target: &Target) -> 
                 return Err(bad_request("the memory target is not owned by this realm"));
             }
             let f: Value = serde_json::from_str(&row.get::<String, _>("fields"))?;
+            if f["always"].as_bool() == Some(true) || f["root_approved"].as_bool() == Some(true) {
+                return Err(bad_request("throughput trials cannot edit pinned or globally published notes"));
+            }
             Ok(json!(Memory {
                 id: id.clone(),
                 scope: string(&f, "scope").into(),
@@ -108,6 +111,9 @@ async fn snapshot(conn: &mut SqliteConnection, realm: &str, target: &Target) -> 
                 session_id: f["session_id"].as_str().map(str::to_owned),
                 enforced_by: string(&f, "enforced_by").into(),
                 updated_at: 0, // Compare content; a write changes the timestamp.
+                summary: string(&f, "summary").into(),
+                topic: string(&f, "topic").into(),
+                ..Default::default()
             }))
         }
         Target::ToolGuidance { key } => {
@@ -246,7 +252,7 @@ fn normalize(realm: &str, target: &Target, before: &Value, after: &Value, requir
                 return Ok(Value::Null);
             }
             let mut m: Memory = serde_json::from_value(after.clone())?;
-            if (!m.id.is_empty() && m.id != *id) || m.scope != required || !m.enforced_by.trim().is_empty() {
+            if (!m.id.is_empty() && m.id != *id) || m.scope != required || !m.enforced_by.trim().is_empty() || m.always {
                 return Err(bad_request("memory must be a plain note with the matching id and exact scope"));
             }
             let session_id = before["session_id"].as_str().map(str::to_owned);
@@ -258,6 +264,11 @@ fn normalize(realm: &str, target: &Target, before: &Value, after: &Value, requir
             m.updated_at = 0;
             m.enforced_by.clear();
             m.text = m.text.trim().to_owned();
+            m.summary = m.summary.trim().to_owned();
+            m.topic = m.topic.trim().to_owned();
+            if m.text != string(before, "text") && m.summary == string(before, "summary") {
+                m.summary.clear();
+            }
             if m.text.is_empty() || m.text.len() > memory::MAX_TEXT {
                 return Err(bad_request("invalid memory text length"));
             }
@@ -555,7 +566,7 @@ async fn refresh(st: &HeadState) {
 
 async fn write(st: &HeadState, realm: &str, target: &Target, value: Value) -> Result<()> {
     match target {
-        Target::Memory { id } if value.is_null() => memory::delete(st, id).await,
+        Target::Memory { id } if value.is_null() => memory::delete_in_realm(st, id, realm).await,
         Target::Memory { .. } => {
             memory::put(st, serde_json::from_value(value)?, realm).await?;
             Ok(())

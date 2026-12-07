@@ -168,7 +168,7 @@ grant(id, from_realm, to_realm,
 - **Sessions:**
   - **Where they run:** a session runs in the realm it is created in: the API's `realm`, else the caller's, else home. Never root (only the assistant's conversations are there), and only in a realm that exists.
   - **Inheritance:** side chats and subagents take their parent's realm. Template runs, automations and workflow runs start their sessions in their own realm.
-  - **What a session gets:** its realm's memory notes and secrets resolved from its realm, falling back to root's for names it hasn't set.
+  - **What a session gets:** matching memory notes from its realm, its app package, and root copies the user explicitly approved for all realms. An approved copy is read-only; to update shared memory, revoke that copy and approve a new one. `remember` can attach an optional single-line summary up to 240 UTF-8 bytes. Secrets resolve from the session's realm, falling back to root for names it hasn't set.
   - **Secret requests:** a worker asks for a secret on behalf of a session (`secret:NAME@<session>`), and the head uses that session's realm for lookup, including root fallback. Bare names from older workers are refused with a request to update. This checks delivery, not later file access or delegation.
 - **The memex:**
   - **Migration:** `0007` gives the memex's data a `realm` (all home).

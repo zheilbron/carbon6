@@ -843,8 +843,10 @@ async fn session_spec(
     } else {
         None
     };
+    let topology = selected.or(journal_topology.as_deref());
     let mut config = session_config(st, row, contract.as_ref()).await?;
-    materialize_runtime_settings(&mut config, project.as_deref(), selected.or(journal_topology.as_deref()));
+    config.memories_json = crate::memory::snapshot_for_session(st, row, project.as_deref(), topology, row.last_seq == 0).await?;
+    materialize_runtime_settings(&mut config, project.as_deref(), topology);
     let mut spec = CreateSession {
         incognito: row.incognito,
         model: Some(ModelSpec {
@@ -873,32 +875,39 @@ async fn session_spec(
 }
 
 /// These selectors refer to real membership, not caller-supplied labels.
+pub(crate) fn runtime_scope_matches(selector: &str, project: Option<&str>, topology: Option<&str>) -> Option<bool> {
+    let (kind, id) = selector.trim().split_once(':')?;
+    let actual = match kind {
+        "project" => project,
+        "topology" => topology,
+        _ => return None,
+    };
+    Some(!id.is_empty() && actual == Some(id))
+}
+
 /// The head drops entries with unmatched scopes and replaces matched selectors
 /// on the outgoing copy to preserve specificity. The worker still checks
 /// ordinary label selectors against its own runtime context.
 fn materialize_runtime_settings(spec: &mut CreateSession, project: Option<&str>, topology: Option<&str>) {
-    let matches_scope = |selector: &str| {
-        let (kind, id) = selector.trim().split_once(':')?;
-        let actual = match kind {
-            "project" => project,
-            "topology" => topology,
-            _ => return None,
-        };
-        Some(!id.is_empty() && actual == Some(id))
-    };
+    let matches_scope = |selector: &str| runtime_scope_matches(selector, project, topology);
     fn materialize(json: &mut String, retain: impl FnMut(&mut Value) -> bool) {
         if let Ok(mut entries) = serde_json::from_str::<Vec<Value>>(json) {
             entries.retain_mut(retain);
             *json = Value::Array(entries).to_string();
         }
     }
-    materialize(&mut spec.memories_json, |note| match note["scope"].as_str().and_then(matches_scope) {
-        Some(false) => false,
-        Some(true) => {
-            note["scope"] = Value::String(String::new());
-            true
+    materialize(&mut spec.memories_json, |note| {
+        if note["_memory_scope_verified"].as_bool() == Some(true) {
+            return true;
         }
-        None => true,
+        match note["scope"].as_str().and_then(matches_scope) {
+            Some(false) => false,
+            Some(true) => {
+                note["scope"] = Value::String(String::new());
+                true
+            }
+            None => true,
+        }
     });
     for list in [&mut spec.skills_json, &mut spec.hooks_json, &mut spec.policies_json] {
         materialize(list, |entry| {
@@ -954,7 +963,6 @@ async fn session_config(
         // Its realm's secrets, and root's it has none of.
         secrets_json: serde_json::to_string(&st.store.secrets_for(&row.realm).await?)?,
         web_search_json: st.store.setting_for(WEB_SEARCH, &row.realm).await?.unwrap_or_default(),
-        memories_json: crate::memory::for_sessions_of(st, &row.realm, &row.instance).await?,
         policies_json: with_builtin_policies(st, st.store.setting_in(POLICIES, &row.realm, &row.instance).await?.unwrap_or_default()).await,
         // This is the session's saved routing cap, not a newly selected
         // route. Refresh must not widen a delegated session's authority.
@@ -1019,6 +1027,8 @@ pub(crate) async fn refresh_spec(st: &HeadState, row: &SessionRow) -> anyhow::Re
                     let (project, contract) = session_project(st, row, None).await?;
                     let mut spec = session_config(st, row, contract.as_ref()).await?;
                     let topology = refresh_topology(st, row, &mut spec).await?;
+                    spec.memories_json =
+                        crate::memory::snapshot_for_session(st, row, project.as_deref(), topology.as_deref(), false).await?;
                     materialize_runtime_settings(&mut spec, project.as_deref(), topology.as_deref());
                     Ok::<_, anyhow::Error>(spec)
                 })
@@ -1030,9 +1040,9 @@ pub(crate) async fn refresh_spec(st: &HeadState, row: &SessionRow) -> anyhow::Re
 
 /// Answers a worker's question about one session's configuration
 /// (lazy_specs_v1, docs/control-plane.md §5.3): the current derived snapshot,
-/// unless the worker's digest says it already has it. A session that is not
-/// this worker's, or gets no worker refresh, is answered with nothing to
-/// change, so its turns are not held up.
+/// unless the worker's digest says it already has it. A new local child can
+/// pull before its Started event has reached the head: such a pull must not
+/// validate a parent snapshot under the child's identity.
 pub async fn spec_reply(st: &HeadState, worker: WorkerId, capabilities: &[String], pull: c6_proto::SpecPull) -> c6_proto::SpecReply {
     // Read before building: a change made meanwhile has a newer revision,
     // so the worker asks again.
@@ -1045,12 +1055,17 @@ pub async fn spec_reply(st: &HeadState, worker: WorkerId, capabilities: &[String
         ..Default::default()
     };
     let result: anyhow::Result<()> = async {
-        let Some(row) = st.store.session(&pull.session_id).await? else { return Ok(()) };
+        let Some(row) = st.store.session(&pull.session_id).await? else {
+            anyhow::bail!("waiting for the session's Started event");
+        };
         if row.worker_id != worker.to_string()
             || row.ownership_epoch as u64 != pull.ownership_epoch
             || !st.store.session_routable(&row.id, worker, row.ownership_epoch).await?
         {
             return Ok(());
+        }
+        if row.last_seq == 0 {
+            anyhow::bail!("waiting for the session's Started event");
         }
         let Some(mut command) = refresh_spec(st, &row).await? else { return Ok(()) };
         prepare_worker_subagents(capabilities, &mut command)?;
@@ -1869,6 +1884,7 @@ pub async fn set_labels(st: &HeadState, session_id: &str, labels: &[String]) -> 
     if !st.store.set_session_labels(session_id, &labels).await? {
         return Err(not_found("no such session"));
     }
+    st.registry.config_changed();
     st.registry.bump();
     let row = st.store.session(session_id).await?.ok_or_else(|| not_found("no such session"))?;
     Ok(crate::convert::session(&row, st.assistant.head_id()))
@@ -4153,6 +4169,10 @@ async fn refresh_topology(st: &HeadState, row: &SessionRow, spec: &mut CreateSes
     spec.topology_role_json = role.map(serde_json::to_string).transpose()?;
     spec.topology_prompt = Some(prompt);
     Ok(Some(original.id))
+}
+
+pub(crate) async fn session_memory_topology(st: &HeadState, row: &SessionRow) -> anyhow::Result<Option<String>> {
+    Ok(original_topology(st, row).await?.map(|(_, spec)| journal_topology(&spec)).transpose()?.map(|topology| topology.id))
 }
 
 /// Local Tasks were created by the worker. Walk only local delegations to

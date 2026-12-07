@@ -4771,6 +4771,15 @@ pub struct Memory {
     #[serde(default)]
     pub scope: String,
     pub text: String,
+    /// A single-line preview of at most 240 UTF-8 bytes; empty means use the note text.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+    /// The user pinned this note for full-text inclusion when its scope matches.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub always: bool,
+    /// An optional directory topic.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub topic: String,
     /// The session that wrote it, if an agent did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
@@ -4781,6 +4790,13 @@ pub struct Memory {
     pub enforced_by: String,
     #[serde(default)]
     pub updated_at: UnixMs,
+}
+
+/// Ask the user to share a reviewed copy of this note from root.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct MemoryRootProposal {
+    pub id: String,
 }
 
 /// A policy: what happens to matching tool calls in sessions with its

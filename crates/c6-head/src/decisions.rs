@@ -591,8 +591,10 @@ async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
         return;
     }
     let cleanup = reference.starts_with(crate::fabric::CLEANUP_REFERENCE);
+    let memory_publish = reference.starts_with(crate::memory::PUBLISH_REF);
     let actionable = !d.options.is_empty()
         && !cleanup
+        && !memory_publish
         && !reference.starts_with("contract:")
         && !reference.starts_with("line:")
         && !reference.starts_with("topology:")
@@ -610,6 +612,8 @@ async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
                     )
                 })
                 .unwrap_or_else(|| "Storage is low. Review the storage inventory in Decisions and Machines in your console.".into())
+        } else if memory_publish {
+            "Review the exact proposed copy in your admin console. Nothing is shared without your approval.".into()
         } else {
             d.document.chars().take(600).collect()
         },
@@ -621,7 +625,7 @@ async fn announce(st: &HeadState, d: &api::Decision, reference: &str) {
         labels: if cleanup { serde_json::from_value(d.context["worker_labels"].clone()).unwrap_or_default() } else { Vec::new() },
         // Cleanup requires the console's authenticated origin. Link to the
         // actual card without minting an approval bearer for file deletion.
-        path: decision_root_path(d).or_else(|| cleanup.then(|| format!("/admin/decisions/{}", d.id))),
+        path: decision_root_path(d).or_else(|| (cleanup || memory_publish).then(|| format!("/admin/decisions/{}", d.id))),
     });
 }
 
@@ -1018,6 +1022,9 @@ pub async fn edit(st: &HeadState, id: i64, e: &api::DecisionEdit) -> anyhow::Res
             if reference.starts_with(crate::fabric::CLEANUP_REFERENCE) {
                 return Err(bad_request("a build-folder cleanup card is one-use; review the next inventory instead"));
             }
+            if reference.starts_with(crate::memory::PUBLISH_REF) {
+                return Err(bad_request("a global memory approval is one-use; make a new proposal instead"));
+            }
             reopen_answer = d.answered_at;
         }
         if !matches!(s.as_str(), "open" | "snoozed" | "dismissed") {
@@ -1148,6 +1155,8 @@ async fn answer_locked(
             }
             note.push_str(&outcome);
         }
+    } else if reference.starts_with(crate::memory::PUBLISH_REF) {
+        crate::memory::answer_root(st, &d, &reference, option, caller).await?;
     } else if reference.starts_with("topology:")
         || (reference.starts_with("settings-proposal:") && d.source == "topology-throughput-setting")
         || (reference.starts_with("contract:")

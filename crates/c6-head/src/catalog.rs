@@ -615,6 +615,7 @@ fn build() -> Vec<Op> {
         op!("memories.create", "knowledge", "POST" "/api/v1/memories", Write, Input::Body(schema::<api::Memory>), "Adds a memory note."),
         op!("memories.update", "knowledge", "PUT" "/api/v1/memories/{id}", Write, Input::Body(schema::<api::Memory>), "Changes a memory note.", choices = &[("id", "memories.list")]),
         op!("memories.delete", "knowledge", "DELETE" "/api/v1/memories/{id}", Destructive, Input::None, "Deletes a memory note.", choices = &[("id", "memories.list")]),
+        op!("memories.propose_root", "knowledge", "POST" "/api/v1/memory-root-proposals", Write, Input::Body(schema::<api::MemoryRootProposal>), "Ask the user to publish an exact copy of a note from root. It is not shared without the user's admin-console approval.", choices = &[("body.id", "memories.list")]),
 
         // Automation.
         op!("triggers.list", "automation", "GET" "/api/v1/triggers", Read, Input::Query(schema::<api::InRealm>), "Triggers: each an event (schedule, webhook, memex event, record created/updated/deleted, decision opened/answered/expired, session finished/failed/needs_approval), a filter on it (JSONPath conditions), and an action (start a template or workflow, write a record, ask a decision, notify), with how its last runs went."),
@@ -993,6 +994,9 @@ pub fn list_schema(key: &str) -> Option<Value> {
         "memory" => json!({"type": "object", "required": ["text"], "properties": {
             "scope": {"type": "string", "description": "One label, or empty: every session"},
             "text": {"type": "string", "maxLength": 2000},
+            "summary": {"type": "string", "maxLength": 240, "description": "Single-line preview, at most 240 UTF-8 bytes"},
+            "always": {"type": "boolean"},
+            "topic": {"type": "string", "maxLength": 96},
             "session_id": {"type": ["string", "null"], "description": "The session that wrote it"}
         }}),
         _ => return None,
