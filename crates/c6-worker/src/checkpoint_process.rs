@@ -40,6 +40,35 @@ pub(crate) async fn conclusive<T>(mut probe: impl AsyncFnMut() -> anyhow::Result
     .await
 }
 
+#[cfg(test)]
+pub(crate) async fn spawn_ready_git(git_dir: &Path, work_tree: &Path) -> anyhow::Result<tokio::process::Child> {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let mut git = tokio::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .arg("--work-tree")
+        .arg(work_tree)
+        .args(["cat-file", "--batch-check"])
+        .current_dir(work_tree)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    // Spawn can return while /proc still shows the parent's argv. Prove that
+    // this child is serving Git requests, then leave stdin open to hold it.
+    c6_testkit::within("checkpoint Git replies to a batch request", async {
+        git.stdin.as_mut().unwrap().write_all(b"refs/c6-test/ready-probe\n").await?;
+        let mut reply = String::new();
+        BufReader::new(git.stdout.as_mut().unwrap()).read_line(&mut reply).await?;
+        anyhow::ensure!(reply == "refs/c6-test/ready-probe missing\n", "unexpected checkpoint Git reply: {reply:?}");
+        anyhow::Ok(())
+    })
+    .await?;
+    Ok(git)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix {
     use std::ffi::OsStr;
@@ -366,7 +395,7 @@ fn scan(_git_dir: &Path) -> anyhow::Result<bool> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
     #[tokio::test]
     async fn identifies_only_the_live_git_process_for_this_repo() -> anyhow::Result<()> {
@@ -383,18 +412,8 @@ mod tests {
         let link = work.join("alias repo.git");
         symlink(&repo, &link)?;
         for alias in [&link as &Path, Path::new("alias repo.git")] {
-            let mut git = tokio::process::Command::new("git")
-                .arg("--git-dir")
-                .arg(alias)
-                .arg("--work-tree")
-                .arg(work)
-                .args(["hash-object", "--stdin"])
-                .current_dir(work)
-                .stdin(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
-            // Leave stdin open so the real Git child cannot finish. Always
-            // reap it before asserting, including when detection fails.
+            let mut git = spawn_ready_git(alias, work).await?;
+            // Reap Git before asserting, including when detection fails.
             let actual = conclusive(async || running(&repo).await).await;
             let unrelated = conclusive(async || running(&other).await).await;
             let _ = git.start_kill();
@@ -415,16 +434,7 @@ mod tests {
         let repo = tempfile::tempdir()?;
         let other = tempfile::tempdir()?;
         assert!(Command::new("git").arg("--git-dir").arg(repo.path()).args(["init", "--quiet"]).status()?.success());
-        let mut git = tokio::process::Command::new("git")
-            .arg("--git-dir")
-            .arg(repo.path())
-            .arg("--work-tree")
-            .arg(repo.path())
-            .args(["hash-object", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
+        let mut git = spawn_ready_git(repo.path(), repo.path()).await?;
 
         let (started, ready) = tokio::sync::oneshot::channel();
         let (stop, keep_going) = std::sync::mpsc::channel::<()>();

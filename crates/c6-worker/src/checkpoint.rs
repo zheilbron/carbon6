@@ -260,7 +260,7 @@ impl Checkpoints {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::checkpoint_process::{OwnershipUncertain, conclusive};
+    use crate::checkpoint_process::{OwnershipUncertain, conclusive, spawn_ready_git};
 
     #[tokio::test]
     async fn snapshot_tree_changes_only_when_files_change() {
@@ -360,20 +360,9 @@ mod tests {
         let work = tempfile::tempdir().unwrap();
         let cp = Checkpoints::new(state.path(), "s1", work.path());
         cp.snapshot().await.unwrap();
-        // The previous worker's argv shape, deliberately without our new
-        // pre-exec hook/sidecar. Spawn's exec handshake and open stdin keep
-        // this real git alive until the ownership checks have finished.
-        let mut child = tokio::process::Command::new("git")
-            .arg("--git-dir")
-            .arg(&cp.git_dir)
-            .arg("--work-tree")
-            .arg(work.path())
-            .args(["hash-object", "--stdin"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        // Use the old worker's argv shape without the sidecar. Wait for Git
+        // to answer before recovery, then hold it alive with open stdin.
+        let mut child = spawn_ready_git(&cp.git_dir, work.path()).await.unwrap();
         std::fs::write(cp.git_dir.join("index.lock"), "live legacy index").unwrap();
         Checkpoints::recover(state.path()).await.unwrap();
         let lock = Checkpoints::open_lock(&cp.git_dir).unwrap();
