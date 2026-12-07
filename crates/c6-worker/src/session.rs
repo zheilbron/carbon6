@@ -9708,9 +9708,8 @@ impl PromptMemory {
             let text = self.text.trim();
             let end = text.char_indices().find_map(|(i, ch)| {
                 let next = i + ch.len_utf8();
-                (matches!(ch, '。' | '！' | '？')
-                    || matches!(ch, '.' | '!' | '?') && text[next..].starts_with(char::is_whitespace))
-                .then_some(next)
+                (matches!(ch, '。' | '！' | '？') || matches!(ch, '.' | '!' | '?') && text[next..].starts_with(char::is_whitespace))
+                    .then_some(next)
             });
             let first = &text[..end.unwrap_or(text.len())];
             if !first.is_empty() && first.len() <= MEMORY_PREVIEW_BYTES {
@@ -11700,7 +11699,9 @@ mod memory_prompt_tests {
         ]);
         assert_eq!(
             memory_section(&spec, &["client:acme".into()], &[]),
-            format!("\n\n# Memory\n\n{GUIDANCE}- [first] (client:acme) First\n- [second] (client:acme) Second\n- [older] (client:acme) Older\n- [all] (all) One Two\n")
+            format!(
+                "\n\n# Memory\n\n{GUIDANCE}- [first] (client:acme) First\n- [second] (client:acme) Second\n- [older] (client:acme) Older\n- [all] (all) One Two\n"
+            )
         );
     }
 
@@ -13218,10 +13219,7 @@ mod claude_code_tools_tests {
         assert!(none.contains("# Memory") && none.contains("The build runs on thalassa."), "{none}");
         assert!(!none.contains("# Task cards") && !none.contains("remember") && !none.contains("forget"), "{none}");
         let all = claude_code_guidance(&spec, &[], &pick(&["remember", "forget", "task_propose", "task_withdraw"]));
-        assert!(
-            all.contains("# Memory") && all.contains("The build runs on thalassa.") && all.contains("mcp__carbon6__Remember"),
-            "{all}"
-        );
+        assert!(all.contains("# Memory") && all.contains("The build runs on thalassa.") && all.contains("mcp__carbon6__Remember"), "{all}");
         assert!(all.contains("# Task cards\n\nPropose useful work."), "{all}");
     }
 }
