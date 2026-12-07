@@ -381,11 +381,8 @@ async fn append_targets_resolve_display_names_without_exposing_records() {
         .await
         .unwrap();
     assert_eq!(written["fields"]["summary"], "new suggestion");
-    let conflict = as_writer(M::POST, &path)
-        .json(&json!({"fields": {"summary": "existing row", "category": "question"}}))
-        .send()
-        .await
-        .unwrap();
+    let conflict =
+        as_writer(M::POST, &path).json(&json!({"fields": {"summary": "existing row", "category": "question"}})).send().await.unwrap();
     assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
     assert!(!conflict.text().await.unwrap().contains(existing_id));
     let id = written["id"].as_str().unwrap();

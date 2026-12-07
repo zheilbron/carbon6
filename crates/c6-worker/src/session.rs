@@ -9268,8 +9268,9 @@ async fn claude_turn(
         // that resumed process also exits before taking the input.
         let Some(bin) = bin.or_else(crate::claude_code::find_claude) else {
             sink.append(session_event::Kind::Error(ErrorEvent {
-                message: "Claude Code: No conversation found with session ID. Claude Code is no longer installed on this worker or on its PATH."
-                    .into(),
+                message:
+                    "Claude Code: No conversation found with session ID. Claude Code is no longer installed on this worker or on its PATH."
+                        .into(),
             }))
             .await?;
             sink.append(session_event::Kind::TurnEnded(TurnEnded { turn, reason: TurnEndReason::Error as i32 })).await?;

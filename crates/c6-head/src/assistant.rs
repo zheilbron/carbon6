@@ -2150,9 +2150,15 @@ mod tests {
         create_catalog_test_realm(st).await;
         let url = format!("http://{}/api/v1/catalog/call", head.ui_addrs[0]);
         let body = json!({"name": CATALOG_COLLECTION, "schema": {"type": "object", "properties": {}}});
-        let response = st.http.post(&url).json(&json!({"op": "collections.create", "input": {
-            "realm": CATALOG_REALM, "body": body
-        }})).send().await.unwrap();
+        let response = st
+            .http
+            .post(&url)
+            .json(&json!({"op": "collections.create", "input": {
+                "realm": CATALOG_REALM, "body": body
+            }}))
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::OK, "{}", response.text().await.unwrap());
         assert!(crate::collections::get(st, crate::realms::HOME, CATALOG_COLLECTION).await.is_err(), "the realm was silently ignored");
         assert!(crate::collections::get(st, CATALOG_REALM, CATALOG_COLLECTION).await.is_ok());
@@ -2224,9 +2230,15 @@ mod tests {
         create_catalog_test_realm(st).await;
         let url = format!("http://{}/api/v1/catalog/call", head.ui_addrs[0]);
         let text = "A note that must not silently land in the default realm";
-        let response = st.http.post(&url).json(&json!({"op": "memories.create", "input": {
-            "realm": CATALOG_REALM, "body": {"text": text}
-        }})).send().await.unwrap();
+        let response = st
+            .http
+            .post(&url)
+            .json(&json!({"op": "memories.create", "input": {
+                "realm": CATALOG_REALM, "body": {"text": text}
+            }}))
+            .send()
+            .await
+            .unwrap();
         let notes = crate::memory::list(st, &crate::realms::Caller::root()).await.unwrap();
         assert!(!notes.iter().any(|note| note.text == text), "a rejected call must not write in any realm: {notes:?}");
         let status = response.status();

@@ -772,8 +772,10 @@ async fn wake(st: &HeadState, name: &str, key: &str, forced: &[String], message:
     let s = state_for(st, &d, key, &realm, watched.as_ref()).await?;
     if weekly_notes.is_some() {
         let session_realm = crate::realms::of_session(st, &s.session_id).await?;
-        anyhow::ensure!(s.realm == realm && session_realm.as_deref() == Some(realm.as_str()),
-            "the weekly watcher session is not in its report's realm");
+        anyhow::ensure!(
+            s.realm == realm && session_realm.as_deref() == Some(realm.as_str()),
+            "the weekly watcher session is not in its report's realm"
+        );
     }
     let mut diff = String::new();
     if let Some(w) = &watched {

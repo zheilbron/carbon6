@@ -409,8 +409,7 @@ async fn weekly_retrospective_keeps_notes_findings_reports_and_retirement_in_the
     }
     env.send(M::POST, "watchers/retro-weekly/run", json!({})).await;
 
-    let requests: Vec<String> =
-        env.mock.requests().into_iter().map(|r| r["messages"].to_string()).filter(|s| s.contains(WEEKLY)).collect();
+    let requests: Vec<String> = env.mock.requests().into_iter().map(|r| r["messages"].to_string()).filter(|s| s.contains(WEEKLY)).collect();
     assert_eq!(requests.len(), 3, "one weekly wake per realm with notes: {requests:?}");
     for (i, marker) in [A_NOTE, B_NOTE, ROOT_NOTE].iter().enumerate() {
         let input = requests.iter().find(|s| s.contains(*marker)).unwrap();
@@ -467,9 +466,14 @@ async fn custom_session_watcher_still_reads_only_its_realms_matching_notes() {
         ("home", "repo:does-not-match", "HOME-OUT-OF-SCOPE-NOTE"),
         ("test-notes-other", "", "OTHER-REALM-NOTE"),
     ] {
-        c6_head::memory::put_as(&env.head.state, c6_api::Memory { scope: scope.into(), text: text.into(), ..Default::default() }, realm, "you")
-            .await
-            .unwrap();
+        c6_head::memory::put_as(
+            &env.head.state,
+            c6_api::Memory { scope: scope.into(), text: text.into(), ..Default::default() },
+            realm,
+            "you",
+        )
+        .await
+        .unwrap();
     }
     let watchers: Vec<Watcher> = env.get("watchers").await;
     let custom = watchers.into_iter().find(|w| w.def.name == "retro").unwrap().def;
