@@ -919,6 +919,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revision_makes_an_inherited_worktree_choice_explicit() {
+        let (_dir, head, _mock, _) = routing_fixture().await;
+        let st = &head.state;
+        let proposed = crate::decisions::task_card(
+            st,
+            "session",
+            "task_propose",
+            &json!({"title": "Keep the task in this folder", "prompt": "Review the adapter."}),
+        )
+        .await
+        .unwrap();
+        let card_id = proposed["id"].as_i64().unwrap();
+        let d = card(st, card_id).await.unwrap();
+        assert_eq!(d.context["worktree"], false);
+        assert_eq!(d.context["worktree_default"], true);
+
+        // The effective boolean is unchanged, but the explicit choice must
+        // survive a later move into a worktree and match the revision history.
+        revise(st, &d, &json!({"worktree": false})).await.unwrap();
+        let persisted = card(st, card_id).await.unwrap();
+        assert_eq!(persisted.context["worktree"], false);
+        assert_eq!(persisted.context["worktree_default"], false, "persist the explicit worktree choice");
+        let history = get(st, card_id).await.unwrap();
+        assert_eq!(history.revisions.len(), 1);
+        assert_eq!(history.revisions[0].after, snapshot(&persisted));
+        head.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn revisions_preserve_context_while_unrelated_writers_commit() {
         let (_dir, head, _mock, _) = routing_fixture().await;
         let st = head.state.clone();
