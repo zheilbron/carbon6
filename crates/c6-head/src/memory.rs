@@ -16,6 +16,9 @@ use crate::realms::{Caller, ROOT};
 use crate::store::SessionRow;
 use crate::{HeadState, bad_request, forbidden, not_found};
 
+// Wire ceiling, not the worker's prompt budget. It leaves room for the full
+// bodies behind hundreds of typical preview rows, without replacing those
+// rows with an omission marker merely because the prompt will show previews.
 const MAX_SNAPSHOT_BYTES: usize = 1_000_000;
 const PIN_BUDGET: usize = 4000;
 pub const MAX_TEXT: usize = 2000;
@@ -698,6 +701,33 @@ mod index_tests {
         let command = crate::sessions::refresh_spec(st, &row).await.unwrap().unwrap();
         let Some(c6_proto::session_command::Kind::RefreshSpec(spec)) = command.kind else { panic!("expected RefreshSpec") };
         serde_json::from_str(&spec.memories_json).unwrap()
+    }
+
+    #[tokio::test]
+    async fn snapshot_carries_155_notes_with_max_length_bodies_for_the_preview_index() {
+        let (_dir, head, _mock, _) = crate::work::tests::routing_fixture().await;
+        let st = &head.state;
+        let body = "\\\"".repeat(MAX_TEXT / 2);
+        let summary = "Review the current production deployment. ".repeat(3);
+        sqlx::query(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<155) \
+             INSERT INTO records (id, realm, collection, fields, version, created_by, updated_by, created_at, updated_at) \
+             SELECT 'note-'||i,'home','memory',json_object('text', ?1, 'summary', ?2, 'topic', 'Operations'),1,'you','you',1,i FROM n",
+        )
+        .bind(&body)
+        .bind(summary.trim())
+        .execute(&st.store.pool)
+        .await
+        .unwrap();
+        let notes = snapshot(st).await;
+        assert_eq!(notes.len(), 155);
+        for n in &notes {
+            assert!(n.get("_memory_snapshot_omitted").is_none());
+            assert_eq!(n["text"], body);
+            assert_eq!(n["summary"], summary.trim());
+            assert_eq!(n["topic"], "Operations");
+        }
+        head.shutdown().await.unwrap();
     }
 
     #[tokio::test]

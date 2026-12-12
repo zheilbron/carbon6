@@ -9740,7 +9740,8 @@ fn yes() -> bool {
 }
 
 const MEMORY_HEADING: &str = "\n\n# Memory\n\n";
-const MEMORY_BYTES: usize = 8000;
+const MEMORY_FULL_BYTES: usize = 8_000;
+const MEMORY_INDEX_BYTES: usize = 32_000;
 const MEMORY_PIN_BYTES: usize = 4000;
 const MEMORY_PREVIEW_BYTES: usize = 240;
 const MEMORY_TOPIC_BYTES: usize = 96;
@@ -9866,8 +9867,8 @@ fn render_memory_section(spec: &CreateSession, labels: &[String], tools: &[Arc<d
         return out;
     }
 
-    let budget = MEMORY_BYTES - MEMORY_HEADING.len();
     if marker.is_none() {
+        let budget = MEMORY_FULL_BYTES - MEMORY_HEADING.len();
         let mut full = String::new();
         if notes.iter().all(|n| append_memory(&mut full, &n.full_row(), budget)) {
             out.push_str(&full);
@@ -9904,7 +9905,7 @@ fn render_memory_section(spec: &CreateSession, labels: &[String], tools: &[Arc<d
         index.push_str("\n## Always (full text)\n\n");
         index.push_str(&pins);
     }
-    let available = budget - index.len();
+    let available = MEMORY_INDEX_BYTES - MEMORY_HEADING.len() - index.len();
     if omitted == 0 {
         let mut summaries = "\n## Note previews\n\nSummaries or pointers, not full text.\n".to_owned();
         if previews.iter().all(|n| append_memory(&mut summaries, &n.preview_row(), available)) {
@@ -12025,7 +12026,8 @@ mod memory_prompt_tests {
         assert_eq!(note_bytes(&full), 8000);
         assert!(full.contains(&boundary));
         let overflow = memory_section(&spec(&(boundary + "x")), &[], &[]);
-        assert!(note_bytes(&overflow) <= 8000);
+        assert!(note_bytes(&overflow) <= 32_000);
+        assert!(overflow.contains("## Note previews"));
         assert!(overflow.contains("- [id] (all) Check the fox service."), "{overflow}");
 
         let pinned = text_at(4000);
@@ -12040,7 +12042,7 @@ mod memory_prompt_tests {
             &[],
             &[],
         );
-        assert!(note_bytes(&prompt) <= 8000);
+        assert!(note_bytes(&prompt) <= 32_000);
         assert!(prompt.contains(&format!("- [id] (all) {pinned}\n")));
         assert!(prompt.contains("- [id2] (all) Use the fox runbook.") && !prompt.contains(&too_big));
         assert!(prompt.contains("- [run] (all) Run the fox check."));
@@ -12048,15 +12050,35 @@ mod memory_prompt_tests {
     }
 
     #[test]
-    fn memory_prompt_groups_a_scoped_155_note_snapshot_without_a_silent_tail() {
+    fn memory_prompt_shows_all_155_previews_of_about_170_bytes_each() {
+        let summary = "Check the deployment record, confirm the live configuration, and compare recent alerts with the owner’s notes before making any production changes.";
         let notes: Vec<_> = (0..155)
+            .map(|i| {
+                serde_json::json!({
+                    "id": format!("n{i:03}"), "scope": "client:acme", "topic": "Operations",
+                    "text": "Canonical body not included in previews. ".repeat(12), "summary": summary,
+                })
+            })
+            .collect();
+        let prompt = memory_section(&snapshot(&notes), &["client:acme".into()], &[]);
+        assert!(prompt.contains("155 matching notes") && prompt.contains("## Note previews"));
+        assert!(!prompt.contains("## Topic directory") && !prompt.contains("Canonical body"));
+        assert!((8_001..=32_000).contains(&note_bytes(&prompt)));
+        for i in 0..155 {
+            assert!(prompt.lines().any(|line| line == format!("- [n{i:03}] (client:acme) {summary}")), "missing preview {i}");
+        }
+    }
+
+    #[test]
+    fn memory_prompt_groups_an_over_budget_scoped_snapshot_without_a_silent_tail() {
+        let notes: Vec<_> = (0..310)
             .map(|i| {
                 let scope = match i % 6 {
                     0 | 2 => "client:acme",
                     5 => "client:other",
                     _ => "",
                 };
-                let topic = if i < 80 { "Build".to_owned() } else { format!("Topic {i}") };
+                let topic = if i < 160 { "Build".to_owned() } else { format!("Topic {i}") };
                 serde_json::json!({
                     "id": format!("n{i}"), "scope": scope, "topic": topic,
                     "updated_at": i, "always": i < 2,
@@ -12068,9 +12090,9 @@ mod memory_prompt_tests {
         let spec = snapshot(&notes);
         let prompt = memory_section(&spec, &["client:acme".into()], &[]);
         assert_eq!(prompt, memory_section(&spec, &["client:acme".into()], &[]));
-        assert!(note_bytes(&prompt) <= 8000);
-        assert!(prompt.contains("130 matching notes") && prompt.contains("## Topic directory"), "{prompt}");
-        assert!(prompt.contains("\"Build\": 65") && prompt.contains("Other: 52"), "{prompt}");
+        assert!(note_bytes(&prompt) <= 32_000);
+        assert!(prompt.contains("259 matching notes") && prompt.contains("## Topic directory"), "{prompt}");
+        assert!(prompt.contains("\"Build\": 132") && prompt.contains("Other: 114"), "{prompt}");
         assert!(prompt.contains("CANONICAL-0 ") && prompt.contains("END-0\n"));
         assert!(prompt.contains("CANONICAL-1 ") && prompt.contains("END-1\n"));
         assert!(!prompt.contains("client:other") && !prompt.contains("[n5]"));
