@@ -12718,14 +12718,22 @@ mod route_tool_tests {
         names.sort();
         assert_eq!(names, ["memory_open", "memory_search"], "Codex tool profile and routing allowlist");
         let link = Arc::new(HeadLink::local(Arc::new(LookupHead)));
-        let parent =
-            Arc::new(SessionHead { link: link.clone(), session_id: "parent".into(), on_behalf_of: "parent".into(), inherited: None });
+        let parent = Arc::new(SessionHead {
+            link: link.clone(),
+            session_id: "parent".into(),
+            on_behalf_of: "parent".into(),
+            inherited: None,
+            incognito: false,
+            tools: std::sync::Weak::new(),
+        });
         let session = Arc::new(SessionTools::new(dir.path().to_owned()));
         session.set_head(Some(Arc::new(SessionHead {
             link,
             session_id: "child".into(),
             on_behalf_of: "parent".into(),
             inherited: Some(parent),
+            incognito: false,
+            tools: Arc::downgrade(&session),
         })));
         let ctx = c6_tools::ToolCtx { session, cancel: Default::default(), output: Arc::new(|_| {}), call_id: "memory".into() };
         for (name, input) in [

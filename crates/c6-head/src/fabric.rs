@@ -233,6 +233,10 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
         if session.worker_id != from.to_string() {
             return Err(if memory_read { memory_not_found() } else { bad_request("that session is not on this worker") });
         }
+        let private = session.incognito || session.parent_id.as_deref().is_some_and(|id| st.store.is_incognito(id));
+        if private && !incognito_session_call(what, &params) {
+            return Err(crate::forbidden("this tool is unavailable in incognito because it may persist or disclose session data"));
+        }
         // Memory uses the actual session, even for a delegated child. Its
         // realm, application, and scope are resolved by the same head
         // selector as the prompt, never from request fields.
@@ -240,10 +244,6 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
             "memory_open" => return memory_open(st, &session.id, &params).await,
             "memory_search" => return memory_search(st, &session.id, params).await,
             _ => {}
-        }
-        let private = session.incognito || session.parent_id.as_deref().is_some_and(|id| st.store.is_incognito(id));
-        if private && !incognito_session_call(what, &params) {
-            return Err(crate::forbidden("this tool is unavailable in incognito because it may persist or disclose session data"));
         }
         // Its own remote subagents (docs/remote-subagents.md).
         if let Some(what) = what.strip_prefix("subagent_") {
@@ -421,9 +421,9 @@ pub async fn handle(st: &HeadState, from: WorkerId, method: &str, mut params: Va
 fn incognito_session_call(method: &str, params: &Value) -> bool {
     match method {
         "decision" => params["push_approval"].is_null(),
-        "api" | "openapi" | "decision_withdraw" | "op" | "sessions" | "kits" | "kit_spec" | "collections" | "records_query"
-        | "records_get" | "series_query" | "template_start" | "subagent_start" | "subagent_continue" | "subagent_message"
-        | "subagent_interrupt" | "subagent_state" | "subagent_peek" => true,
+        "memory_open" | "memory_search" | "api" | "openapi" | "decision_withdraw" | "op" | "sessions" | "kits" | "kit_spec"
+        | "collections" | "records_query" | "records_get" | "series_query" | "template_start" | "subagent_start" | "subagent_continue"
+        | "subagent_message" | "subagent_interrupt" | "subagent_state" | "subagent_peek" => true,
         _ => false,
     }
 }
